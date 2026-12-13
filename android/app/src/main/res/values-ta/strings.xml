@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">லோக்கல் கனெக்ட்</string>
+    <string name="welcome_title">LocalConnect-க்கு வரவேற்கிறோம்</string>
+    <string name="select_language">உங்கள் மொழியைத் தேர்ந்தெடுக்கவும்</string>
+    <string name="role_worker">தொழிலாளி</string>
+    <string name="role_employer">முதலாளி</string>
+    <string name="role_customer">வாடிக்கையாளர்</string>
+    <string name="role_provider">சேவை வழங்குநர்</string>
+    <string name="meeting_otp_title">நேரடி சந்திப்பு சரிபார்ப்பு</string>
+</resources>
+

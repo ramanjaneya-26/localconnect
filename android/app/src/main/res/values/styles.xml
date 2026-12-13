@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LocalConnect" parent="Theme.MaterialComponents.DayNight.DarkActionBar">
+        <item name="colorPrimary">#16a34a</item>
+        <item name="colorPrimaryVariant">#14532d</item>
+        <item name="colorOnPrimary">#ffffff</item>
+        <item name="colorSecondary">#f59e0b</item>
+        <item name="android:statusBarColor">#0f172a</item>
+    </style>
+
+    <style name="Theme.LocalConnect.NoActionBar" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#16a34a</item>
+        <item name="android:statusBarColor">#0f172a</item>
+    </style>
+</resources>
+

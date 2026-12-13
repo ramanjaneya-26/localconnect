@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">లోకల్ కనెక్ట్</string>
+    <string name="welcome_title">LocalConnect కి స్వాగతం</string>
+    <string name="select_language">మీ భాషను ఎంచుకోండి</string>
+    <string name="role_worker">కార్మికుడు</string>
+    <string name="role_employer">యజమాని</string>
+    <string name="role_customer">కస్టమర్</string>
+    <string name="role_provider">సేవా ప్రదాత</string>
+    <string name="meeting_otp_title">ప్రత్యక్ష సమావేశం ధృవీకరణ</string>
+</resources>
+

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LocalConnect</string>
+    <string name="welcome_title">Welcome to LocalConnect</string>
+    <string name="select_language">Select Your Language</string>
+    <string name="role_worker">Worker</string>
+    <string name="role_employer">Employer</string>
+    <string name="role_customer">Customer</string>
+    <string name="role_provider">Service Provider</string>
+    <string name="meeting_otp_title">Physical Meeting Verification</string>
+    <string name="status_verified_work_started">VERIFIED - WORK STARTED</string>
+    <string name="status_verified_service_started">VERIFIED - SERVICE STARTED</string>
+</resources>
+

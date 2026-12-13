@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ಲೋಕಲ್ ಕನೆಕ್ಟ್</string>
+    <string name="welcome_title">LocalConnect ಗೆ ಸುಸ್ವಾಗತ</string>
+    <string name="select_language">ನಿಮ್ಮ ಭಾಷೆಯನ್ನು ಆಯ್ಕೆಮಾಡಿ</string>
+    <string name="role_worker">ದೈನಂದಿನ ಕಾರ್ಮಿಕ</string>
+    <string name="role_employer">ಉದ್ಯೋಗದಾತ / ಮಾಲೀಕ</string>
+    <string name="role_customer">ಗ್ರಾಹಕರು</string>
+    <string name="role_provider">ಸೇವಾ ಒದಗಿಸುವವರು</string>
+    <string name="meeting_otp_title">ಭೌತಿಕ ಭೇಟಿ ದೃಢೀಕರಣ</string>
+    <string name="status_verified_work_started">ಪರಿಶೀಲಿಸಲಾಗಿದೆ - ಕೆಲಸ ಪ್ರಾರಂಭವಾಗಿದೆ</string>
+    <string name="status_verified_service_started">ಪರಿಶೀಲಿಸಲಾಗಿದೆ - ಸೇವೆ ಪ್ರಾರಂಭವಾಗಿದೆ</string>
+</resources>
+

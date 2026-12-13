@@ -1,0 +1,13 @@
+{
+  "name": "localconnect-root",
+  "version": "1.0.0",
+  "description": "LocalConnect - Location-Based Android Application Connecting Workers, Employers, Customers, and Service Providers",
+  "scripts": {
+    "start": "node start.js",
+    "backend": "cd backend && node server.js",
+    "frontend": "cd frontend && npm run dev",
+    "build:frontend": "cd frontend && npm run build",
+    "test:api": "node test-system.js"
+  }
+}
+
