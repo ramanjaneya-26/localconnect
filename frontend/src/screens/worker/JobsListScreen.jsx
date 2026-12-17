@@ -17,7 +17,16 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { NewUserBadge } from '../../components/NewUserBadge';
+import { ClickableMapLocation, GetDirectionsButton } from '../../components/ClickableMapLocation';
+import { ExactLocationPicker } from '../../components/ExactLocationPicker';
+import { hasValidCoords } from '../../utils/locationUtils';
 import { calculateDistanceKm } from '../../utils/providerDisplay';
+import {
+  AVAILABILITY_OPTIONS,
+  normalizeAvailability,
+  doesJobMatchWorkerAvailability,
+  isJobWeekend
+} from '../../utils/availabilityUtils';
 import { useLanguage } from '../../context/LanguageContext';
 import {
   subscribeJobPosts,
@@ -26,8 +35,12 @@ import {
   withdrawJobApplication,
   getWorkerProfile,
   saveWorkerProfile,
-  isJobFilled
+  isJobFilled,
+  createOrGetChatThread
 } from '../../services/firestoreService';
+import { confirmPaymentByWorker } from '../../services/paymentService';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '../../firebase';
 import { formatTimeRange12h } from '../../utils/timeFormat';
 
 function parseSkillsList(rawSkill, rawSkillsArr) {
@@ -92,7 +105,7 @@ function formatWorkTypeLabel(job) {
   return job?.type === 'gig' ? 'Gig Work' : job?.type || 'Full-time';
 }
 
-export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
+export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initialJobId = null, initialToast = '', onClearInitialJob }) {
   const { currentUser, currentGps, workerType } = useAuth();
   const { t } = useLanguage();
 
@@ -134,9 +147,14 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
   const [activeSkills, setActiveSkills] = useState(initialSkills);
   const [skillFilterEnabled, setSkillFilterEnabled] = useState(false);
   const [searchText, setSearchText] = useState('');
-  const [locationFilter, setLocationFilter] = useState('');
+  const [locationFilterData, setLocationFilterData] = useState(null);
+  const [showLocationFilterPicker, setShowLocationFilterPicker] = useState(false);
   const [dateFilter, setDateFilter] = useState('');
   const [minPayFilter, setMinPayFilter] = useState('');
+  const [workerAvailability, setWorkerAvailability] = useState(() =>
+    normalizeAvailability(currentUser?.availability || 'IMMEDIATE')
+  );
+  const [availabilityFilterOverride, setAvailabilityFilterOverride] = useState(false);
 
   const [jobPosts, setJobPosts] = useState([]);
   const [myApps, setMyApps] = useState([]);
@@ -145,6 +163,10 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
   const [appliedSuccessJob, setAppliedSuccessJob] = useState(null);
   const [selectedJob, setSelectedJob] = useState(null);
   const [feedback, setFeedback] = useState({ type: '', text: '' });
+  const [confirmingPay, setConfirmingPay] = useState(false);
+  const [disputeModalApp, setDisputeModalApp] = useState(null);
+  const [disputeReason, setDisputeReason] = useState('Not Paid');
+  const [disputeNote, setDisputeNote] = useState('');
 
   const listScrollRef = useRef(null);
   const savedScrollTopRef = useRef(0);
@@ -204,7 +226,8 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
     preferredJobType: 'fulltime',
     expectedSalary: '',
     availability: 'Immediate',
-    preferredLocation: ''
+    preferredLocation: '',
+    locationData: null
   });
   const [savingProfile, setSavingProfile] = useState(false);
 
@@ -229,9 +252,22 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
               skills: Array.isArray(wp.skills) ? wp.skills.join(', ') : wp.skills || '',
               preferredJobType: profWorkType,
               expectedSalary: wp.expectedSalary || '',
-              availability: wp.availability || 'Immediate',
-              preferredLocation: wp.preferredLocation || ''
+              availability: normalizeAvailability(wp.availability || 'IMMEDIATE'),
+              preferredLocation: wp.preferredLocation || '',
+              locationData: hasValidCoords(wp.locationDetails)
+                ? wp.locationDetails
+                : hasValidCoords(wp)
+                ? {
+                    latitude: Number(wp.latitude ?? wp.lat),
+                    longitude: Number(wp.longitude ?? wp.lng),
+                    fullAddress: wp.preferredLocation || wp.location || '',
+                    address: wp.preferredLocation || wp.location || ''
+                  }
+                : null
             });
+            if (wp.availability) {
+              setWorkerAvailability(normalizeAvailability(wp.availability));
+            }
             if (profSkills.length > 0) {
               setActiveSkills(profSkills);
             }
@@ -244,6 +280,35 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
       unsubApps();
     };
   }, [workerId]);
+
+  useEffect(() => {
+    if (initialToast) {
+      setFeedback({ type: 'error', text: initialToast });
+    }
+  }, [initialToast]);
+
+  useEffect(() => {
+    if (!initialJobId) return;
+    const targetId = String(initialJobId);
+    const localMatch = jobPosts.find((p) => String(p.postId || p.id) === targetId);
+    if (localMatch) {
+      setSelectedJob(localMatch);
+      if (onClearInitialJob) onClearInitialJob();
+      return;
+    }
+    getDoc(doc(db, 'JobPosts', targetId))
+      .then((snap) => {
+        if (snap.exists()) {
+          setSelectedJob({ id: snap.id, postId: snap.id, ...snap.data() });
+        } else {
+          setFeedback({ type: 'error', text: 'Job not found / may have been deleted' });
+        }
+        if (onClearInitialJob) onClearInitialJob();
+      })
+      .catch(() => {
+        if (onClearInitialJob) onClearInitialJob();
+      });
+  }, [initialJobId, jobPosts]);
 
   const appByJobId = useMemo(() => {
     const map = {};
@@ -273,9 +338,18 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
         const hay = `${job.title || ''} ${job.category || ''} ${job.description || ''} ${job.organisationName || ''} ${job.employerName || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
-      if (locationFilter.trim()) {
-        const lq = locationFilter.toLowerCase();
-        if (!(job.location || '').toLowerCase().includes(lq)) return false;
+      if (hasValidCoords(locationFilterData)) {
+        const jLat = job.latitude ?? job.lat;
+        const jLng = job.longitude ?? job.lng;
+        if (hasValidCoords({ latitude: jLat, longitude: jLng })) {
+          const dist = calculateDistanceKm(
+            locationFilterData.latitude,
+            locationFilterData.longitude,
+            Number(jLat),
+            Number(jLng)
+          );
+          if (dist !== null && dist > 20) return false;
+        }
       }
       if (dateFilter) {
         if ((job.date || '') !== dateFilter) return false;
@@ -284,9 +358,26 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
         const pay = Number(job.payment ?? job.salary ?? 0);
         if (pay < Number(minPayFilter)) return false;
       }
+      if (!availabilityFilterOverride && !doesJobMatchWorkerAvailability(job, workerAvailability)) {
+        return false;
+      }
       return true;
+    }).sort((a, b) => {
+      if (workerAvailability === 'WEEKENDS_ONLY') {
+        const wa = isJobWeekend(a) ? 0 : 1;
+        const wb = isJobWeekend(b) ? 0 : 1;
+        if (wa !== wb) return wa - wb;
+      }
+      const refLat = hasValidCoords(locationFilterData) ? locationFilterData.latitude : workerLat;
+      const refLng = hasValidCoords(locationFilterData) ? locationFilterData.longitude : workerLng;
+      const da = calculateDistanceKm(refLat, refLng, a.latitude ?? a.lat, a.longitude ?? a.lng);
+      const db = calculateDistanceKm(refLat, refLng, b.latitude ?? b.lat, b.longitude ?? b.lng);
+      if (da === null && db === null) return 0;
+      if (da === null) return 1;
+      if (db === null) return -1;
+      return da - db;
     });
-  }, [jobPosts, typeFilter, skillFilterEnabled, activeSkills, searchText, locationFilter, dateFilter, minPayFilter]);
+  }, [jobPosts, typeFilter, skillFilterEnabled, activeSkills, searchText, locationFilterData, dateFilter, minPayFilter, workerLat, workerLng, workerAvailability, availabilityFilterOverride]);
 
   const handleApply = async (job) => {
     try {
@@ -324,8 +415,10 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
       localStorage.setItem('preferred_work_type', profileForm.preferredJobType);
       localStorage.setItem('preferred_skill', updatedSkills.join(', '));
       localStorage.setItem('preferred_skills', JSON.stringify(updatedSkills));
+      const normalizedAvail = normalizeAvailability(profileForm.availability);
       await saveWorkerProfile(workerId, {
         ...profileForm,
+        availability: normalizedAvail,
         name: currentUser?.fullName || currentUser?.name || '',
         fullName: currentUser?.fullName || currentUser?.name || '',
         mobile: currentUser?.mobileNumber || currentUser?.phone || '',
@@ -333,8 +426,19 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
         email: currentUser?.email || '',
         preferred_work_type: profileForm.preferredJobType,
         preferred_skill: updatedSkills.join(', '),
-        preferred_skills: updatedSkills
+        preferred_skills: updatedSkills,
+        ...(hasValidCoords(profileForm.locationData)
+          ? {
+              preferredLocation: profileForm.locationData.fullAddress || profileForm.locationData.address,
+              location: profileForm.locationData.address || profileForm.locationData.fullAddress,
+              latitude: profileForm.locationData.latitude,
+              longitude: profileForm.locationData.longitude,
+              locationDetails: profileForm.locationData
+            }
+          : {})
       });
+      setWorkerAvailability(normalizedAvail);
+      setAvailabilityFilterOverride(false);
       setActiveSkills(updatedSkills);
       setIsProfileModalOpen(false);
       setFeedback({ type: 'success', text: 'Profile saved!' });
@@ -358,8 +462,7 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
           <div className="mt-5 w-full max-w-sm p-4 rounded-2xl bg-slate-50 border border-slate-200 text-left space-y-1.5 text-xs">
             <div className="font-black text-slate-900 text-sm">{appliedSuccessJob.title}</div>
             <div className="text-slate-600 flex items-center gap-1.5">
-              <MapPin size={12} className="text-red-500" />
-              <span>{appliedSuccessJob.location || 'Bengaluru'}</span>
+              <ClickableMapLocation location={appliedSuccessJob.location} fallback="Bengaluru" />
             </div>
             {(appliedSuccessJob.duration || appliedSuccessJob.timings || appliedSuccessJob.workingHours) && (
               <div className="text-slate-600 flex items-center gap-1.5">
@@ -472,22 +575,29 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Availability</label>
-                <input
-                  type="text"
-                  value={profileForm.availability}
+                <select
+                  value={normalizeAvailability(profileForm.availability)}
                   onChange={(e) => setProfileForm({ ...profileForm, availability: e.target.value })}
-                  placeholder="Immediate"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
-                />
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none bg-white font-semibold"
+                >
+                  {AVAILABILITY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
               </div>
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">Preferred Location</label>
-                <input
-                  type="text"
-                  value={profileForm.preferredLocation}
-                  onChange={(e) => setProfileForm({ ...profileForm, preferredLocation: e.target.value })}
-                  placeholder="Bengaluru"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
+              <div className="col-span-2">
+                <ExactLocationPicker
+                  value={profileForm.locationData}
+                  onChange={(loc) =>
+                    setProfileForm({
+                      ...profileForm,
+                      preferredLocation: loc.fullAddress || loc.address,
+                      locationData: loc
+                    })
+                  }
+                  label="Work / Preferred Location *"
+                  helperText="Pick exact work location using GPS or Maps."
+                  mapTitle="Set Work Location"
                 />
               </div>
             </div>
@@ -594,10 +704,41 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
           <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-2.5 text-xs">
             <div>
               <span className="text-[10px] font-black uppercase text-slate-400 block">Area &amp; Full Address</span>
-              <p className="font-bold text-slate-800 flex items-start gap-1.5 mt-0.5">
-                <MapPin size={14} className="text-red-500 shrink-0 mt-0.5" />
-                <span>{locText}{fullAddress && fullAddress !== locText ? ` — ${fullAddress}` : ''}</span>
-              </p>
+              <div className="font-bold text-slate-800 mt-0.5 space-y-2">
+                <ClickableMapLocation
+                  location={
+                    (selectedJob.location || selectedJob.area || '') &&
+                    fullAddress &&
+                    fullAddress !== (selectedJob.location || selectedJob.area)
+                      ? `${selectedJob.location || selectedJob.area} ${fullAddress}`
+                      : (selectedJob.workplaceAddress || selectedJob.fullAddress || selectedJob.address || selectedJob.location || selectedJob.area || '')
+                  }
+                  latitude={selectedJob.latitude ?? selectedJob.lat}
+                  longitude={selectedJob.longitude ?? selectedJob.lng}
+                  fallback="Bengaluru"
+                />
+                <div className="flex items-center gap-2 flex-wrap">
+                  <GetDirectionsButton
+                    latitude={selectedJob.latitude ?? selectedJob.lat}
+                    longitude={selectedJob.longitude ?? selectedJob.lng}
+                    fallbackLocation={selectedJob.workplaceAddress || selectedJob.location || ''}
+                    label="Get Directions (Google Maps)"
+                  />
+                  {(() => {
+                    const dist = calculateDistanceKm(
+                      workerLat,
+                      workerLng,
+                      selectedJob.latitude ?? selectedJob.lat,
+                      selectedJob.longitude ?? selectedJob.lng
+                    );
+                    return dist !== null ? (
+                      <span className="text-[11px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-xl">
+                        {dist} km from you
+                      </span>
+                    ) : null;
+                  })()}
+                </div>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100">
@@ -640,6 +781,212 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
             </div>
           </div>
 
+          {/* Accepted / Working / Completed Banner + Timeline + Payment Confirmation */}
+          {(() => {
+            const appSt = String(existingApp?.status || '').toLowerCase();
+            const isAccepted = appSt === 'accepted';
+            const isWorking = appSt === 'started' || appSt === 'verified';
+            const isCompleted = appSt === 'completed';
+            if (!isAccepted && !isWorking && !isCompleted) return null;
+
+            const pStatus = String(existingApp?.paymentStatus || '').toLowerCase();
+            const isPaidWaiting = pStatus === 'waiting_for_worker_confirmation' || pStatus === 'paid_by_employer';
+            const isPaymentConfirmed = pStatus === 'payment_confirmed';
+            const isPaymentDisputed = pStatus === 'payment_disputed';
+
+            return (
+              <div className="bg-emerald-50 border-2 border-emerald-300 rounded-2xl p-3.5 space-y-2.5 shadow-xs">
+                <div className="flex items-center justify-between gap-2 text-emerald-900 font-black text-xs">
+                  <span className="flex items-center gap-1.5">
+                    <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                    {isCompleted
+                      ? `✓ Work Completed${existingApp?.completedTimeLabel ? ` at ${existingApp.completedTimeLabel}` : ''}`
+                      : isWorking
+                      ? `Working...${existingApp?.workStartedTimeLabel ? ` (Started ${existingApp.workStartedTimeLabel})` : ''}`
+                      : `ACCEPTED by ${empName} for ${selectedJob.title}`}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-black shrink-0">
+                    {isCompleted ? 'Completed' : isWorking ? 'Working...' : 'Accepted'}
+                  </span>
+                </div>
+
+                {/* 5-Step Timeline */}
+                <div className="px-2.5 py-2 bg-white border border-emerald-200 rounded-xl text-[10px] font-bold text-slate-600 flex flex-wrap items-center gap-1">
+                  <span className="text-emerald-700">✓ Accepted</span>
+                  <span>→</span>
+                  <span className={isWorking || isCompleted ? 'text-emerald-700' : 'text-slate-400'}>
+                    {isWorking || isCompleted ? '✓ ' : ''}OTP Verified
+                  </span>
+                  <span>→</span>
+                  <span className={isCompleted ? 'text-emerald-700' : 'text-slate-400'}>
+                    {isCompleted ? '✓ ' : ''}Completed
+                  </span>
+                  <span>→</span>
+                  <span className={isPaidWaiting || isPaymentConfirmed ? 'text-emerald-700' : 'text-slate-400'}>
+                    {isPaidWaiting || isPaymentConfirmed ? '✓ ' : ''}Paid
+                  </span>
+                  <span>→</span>
+                  <span className={isPaymentConfirmed ? 'text-emerald-800 font-black' : 'text-slate-400'}>
+                    {isPaymentConfirmed ? '✓ ' : ''}Confirmed
+                  </span>
+                </div>
+
+                {/* Payment Confirmation Card (Worker only, after Employer marks Paid) */}
+                {isCompleted && isPaidWaiting && (
+                  <div className="p-3 bg-white border-2 border-amber-400 rounded-2xl space-y-2.5 shadow-sm">
+                    <p className="text-xs font-black text-slate-900">
+                      {empName} says he paid ₹{existingApp.paymentAmount} by {existingApp.paymentMethod}. Did you receive?
+                    </p>
+                    <p className="text-[11px] font-bold text-slate-700">
+                      {empName} ₹{existingApp.paymentAmount} ({existingApp.paymentMethod}) ನೀಡಿದ್ದಾರೆಂದು ಹೇಳಿದ್ದಾರೆ. ನಿಮಗೆ ಹಣ ಸಿಕ್ಕಿತೇ?
+                    </p>
+                    <div className="grid grid-cols-1 gap-2">
+                      <button
+                        type="button"
+                        disabled={confirmingPay}
+                        onClick={async () => {
+                          try {
+                            setConfirmingPay(true);
+                            await confirmPaymentByWorker({
+                              application: existingApp,
+                              workerId,
+                              received: true
+                            });
+                            setFeedback({ type: 'success', text: `✓ Payment Completed - ₹${existingApp.paymentAmount} Received` });
+                          } catch (err) {
+                            setFeedback({ type: 'error', text: err?.message || 'Could not confirm payment' });
+                          } finally {
+                            setConfirmingPay(false);
+                          }
+                        }}
+                        className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black shadow-sm"
+                      >
+                        ✅ Yes, I Received ₹{existingApp.paymentAmount} (ಹೌದು, ಸಿಕ್ಕಿದೆ)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={confirmingPay}
+                        onClick={() => {
+                          setDisputeReason('Not Paid');
+                          setDisputeNote('');
+                          setDisputeModalApp(existingApp);
+                        }}
+                        className="w-full py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black shadow-sm"
+                      >
+                        ❌ No, I Did Not Receive (ಇಲ್ಲ, ಸಿಕ್ಕಿಲ್ಲ)
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isCompleted && isPaymentConfirmed && (
+                  <div className="p-2.5 bg-emerald-100 border border-emerald-400 text-emerald-900 rounded-xl text-xs font-black text-center">
+                    ✓ Payment Completed - ₹{existingApp.paymentAmount} Received ({existingApp.paymentMethod})
+                  </div>
+                )}
+
+                {isCompleted && isPaymentDisputed && (
+                  <div className="p-2.5 bg-red-50 border border-red-300 text-red-800 rounded-xl text-xs font-black text-center">
+                    ⚠️ Payment Dispute - Waiting for Employer to resolve ({existingApp.paymentDisputeReason || 'Not Received'})
+                  </div>
+                )}
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!onOpenChat) return;
+                      const thread = await createOrGetChatThread({
+                        jobId: postId,
+                        jobTitle: selectedJob.title || 'Job',
+                        employerId: String(selectedJob.employerId || ''),
+                        employerName: empName,
+                        workerId: String(workerId || ''),
+                        workerName: currentUser?.fullName || currentUser?.name || 'Worker'
+                      }).catch(() => null);
+                      onOpenChat(thread);
+                    }}
+                    className="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1"
+                  >
+                    <MessageSquare size={13} /> Chat with Employer
+                  </button>
+                  <a
+                    href={`tel:${empPhone}`}
+                    className="py-2 px-3 bg-white border border-emerald-300 text-emerald-800 rounded-xl text-xs font-black flex items-center justify-center gap-1"
+                  >
+                    <Phone size={13} /> Call Employer
+                  </a>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Payment Dispute Modal */}
+          {disputeModalApp && (
+            <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+              <div className="bg-white rounded-3xl w-full max-w-sm p-5 space-y-3 shadow-2xl">
+                <h3 className="font-black text-base text-slate-900">What happened? / ಏನಾಯಿತು?</h3>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {['Paid Less', 'Not Paid', 'UPI Failed'].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setDisputeReason(r)}
+                      className={`py-2 px-2 rounded-xl text-[11px] font-black border ${
+                        disputeReason === r
+                          ? 'bg-red-600 text-white border-red-600'
+                          : 'bg-slate-50 text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+                <textarea
+                  rows={2}
+                  value={disputeNote}
+                  onChange={(e) => setDisputeNote(e.target.value)}
+                  placeholder="Optional details (e.g. paid ₹500 instead of ₹800)..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDisputeModalApp(null)}
+                    className="flex-1 py-2.5 bg-slate-100 text-slate-700 font-bold rounded-xl text-xs"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={confirmingPay}
+                    onClick={async () => {
+                      try {
+                        setConfirmingPay(true);
+                        await confirmPaymentByWorker({
+                          application: disputeModalApp,
+                          workerId,
+                          received: false,
+                          disputeReason,
+                          disputeNote
+                        });
+                        setDisputeModalApp(null);
+                        setFeedback({ type: 'error', text: 'Payment dispute sent to Employer.' });
+                      } catch (err) {
+                        setFeedback({ type: 'error', text: err?.message || 'Could not report dispute' });
+                      } finally {
+                        setConfirmingPay(false);
+                      }
+                    }}
+                    className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 text-white font-black rounded-xl text-xs"
+                  >
+                    Submit Dispute
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Full Work Description */}
           <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-1.5">
             <span className="text-[10px] font-black uppercase text-slate-400 block">Work Description</span>
@@ -659,7 +1006,22 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
           </a>
           <button
             type="button"
-            onClick={() => onOpenChat && onOpenChat()}
+            onClick={async () => {
+              if (!onOpenChat) return;
+              if (selectedJob.employerId && workerId) {
+                const thread = await createOrGetChatThread({
+                  jobId: postId,
+                  jobTitle: selectedJob.title || 'Job',
+                  employerId: String(selectedJob.employerId),
+                  employerName: empName,
+                  workerId: String(workerId),
+                  workerName: currentUser?.fullName || currentUser?.name || 'Worker'
+                }).catch(() => null);
+                onOpenChat(thread);
+              } else {
+                onOpenChat(null);
+              }
+            }}
             className="py-2.5 px-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-900 border border-slate-200 font-black text-xs flex items-center justify-center gap-1"
           >
             <MessageSquare size={14} /> Chat
@@ -675,7 +1037,11 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
               onClick={() => existingApp.status === 'Applied' && handleWithdraw(existingApp)}
               className="py-2.5 px-2 rounded-xl bg-blue-100 text-blue-800 font-black text-xs flex items-center justify-center gap-1"
             >
-              <CheckCircle2 size={14} /> {existingApp.status}
+              <CheckCircle2 size={14} />{' '}
+              {String(existingApp.status || '').toLowerCase() === 'started' ||
+              String(existingApp.status || '').toLowerCase() === 'verified'
+                ? 'Working...'
+                : existingApp.status}
             </button>
           ) : (
             <button
@@ -807,6 +1173,32 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
             </div>
           )}
 
+          {/* Auto-applied Weekend Filter Chip */}
+          {workerAvailability === 'WEEKENDS_ONLY' && !availabilityFilterOverride && (
+            <div
+              className="flex items-center justify-between gap-2 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl text-[11px] font-bold text-indigo-900"
+              data-testid="weekend-filter-chip"
+            >
+              <span className="truncate">
+                Showing Weekend Jobs Only (Sat-Sun) -{' '}
+                <button
+                  type="button"
+                  onClick={() => setIsProfileModalOpen(true)}
+                  className="underline font-black text-indigo-700"
+                >
+                  Change in Profile
+                </button>
+              </span>
+              <button
+                type="button"
+                onClick={() => setAvailabilityFilterOverride(true)}
+                className="text-red-600 font-black underline shrink-0"
+              >
+                Clear
+              </button>
+            </div>
+          )}
+
           {/* Search & Filter Controls */}
           <div className="bg-white p-3 rounded-2xl border border-slate-200 space-y-2">
             <div className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200">
@@ -820,13 +1212,22 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
               />
             </div>
             <div className="grid grid-cols-3 gap-2">
-              <input
-                type="text"
-                value={locationFilter}
-                onChange={(e) => setLocationFilter(e.target.value)}
-                placeholder={t('jobs.locationPlaceholder')}
-                className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-semibold outline-none"
-              />
+              <button
+                type="button"
+                onClick={() => setShowLocationFilterPicker((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border flex items-center gap-1 truncate ${
+                  hasValidCoords(locationFilterData)
+                    ? 'bg-blue-50 border-blue-400 text-blue-800'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                <MapPin size={12} className="shrink-0 text-red-500" />
+                <span className="truncate">
+                  {hasValidCoords(locationFilterData)
+                    ? locationFilterData.area || locationFilterData.address || 'Pin Set'
+                    : 'Filter Pin'}
+                </span>
+              </button>
               <input
                 type="date"
                 value={dateFilter}
@@ -841,6 +1242,34 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
                 className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-semibold outline-none"
               />
             </div>
+
+            {showLocationFilterPicker && (
+              <div className="pt-2 border-t border-slate-200 space-y-2">
+                <ExactLocationPicker
+                  value={locationFilterData}
+                  onChange={(loc) => {
+                    setLocationFilterData(loc);
+                    setShowLocationFilterPicker(false);
+                  }}
+                  label="Filter Nearby Jobs (within 20 km)"
+                  helperText="Select exact pin via GPS or Maps."
+                  compact
+                  mapTitle="Set Search Center Pin"
+                />
+                {hasValidCoords(locationFilterData) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocationFilterData(null);
+                      setShowLocationFilterPicker(false);
+                    }}
+                    className="text-[11px] font-black text-red-600 underline"
+                  >
+                    Clear Location Filter
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Job List */}
@@ -893,11 +1322,18 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
                       <h3 className="font-black text-sm text-slate-900 leading-snug">
                         {job.title}
                       </h3>
-                      {isHiring && (
-                        <span className="shrink-0 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
-                          Actively Hiring
-                        </span>
-                      )}
+                      <div className="flex items-center gap-1 shrink-0">
+                        {isJobWeekend(job) && (
+                          <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black">
+                            Weekend (Sat-Sun)
+                          </span>
+                        )}
+                        {isHiring && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
+                            Actively Hiring
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     {/* Second line: Name / Company */}
@@ -906,11 +1342,15 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat }) {
                     </p>
 
                     {/* Row 1: Area + Wage */}
-                    <div className="flex items-center justify-between text-xs text-slate-700 pt-0.5">
-                      <span className="flex items-center gap-1 font-semibold truncate">
-                        <span>📍</span>
-                        <span>{locText}</span>
-                      </span>
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-700 pt-0.5">
+                      <ClickableMapLocation
+                        location={job.location || job.area || job.workplaceAddress || ''}
+                        latitude={job.latitude ?? job.lat}
+                        longitude={job.longitude ?? job.lng}
+                        fallback="Bengaluru"
+                        truncate
+                        className="font-semibold"
+                      />
                       <span className="font-black text-emerald-700 shrink-0">
                         💰 ₹{payAmount}/{job.salaryType || 'day'}
                       </span>

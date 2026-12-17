@@ -19,9 +19,10 @@ import {
   saveServiceProviderProfile,
   toggleServiceProviderAvailability,
   subscribeProviderBookings,
-  updateServiceBookingStatus,
-  submitReview
+  updateServiceBookingStatus
 } from '../../services/firestoreService';
+import { ExactLocationPicker } from '../../components/ExactLocationPicker';
+import { hasValidCoords } from '../../utils/locationUtils';
 
 const CATEGORIES = [
   'Electrical work',
@@ -41,24 +42,26 @@ export function ProviderDashboard() {
   const [bookings, setBookings] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isEditOpen, setIsEditOpen] = useState(false);
-  const [isEditingLocation, setIsEditingLocation] = useState(false);
   const [isQuickLocOpen, setIsQuickLocOpen] = useState(false);
-  const [quickLocText, setQuickLocText] = useState(currentGps?.address || 'Bengaluru');
   const [isQuickServiceOpen, setIsQuickServiceOpen] = useState(false);
+  const [locationData, setLocationData] = useState(
+    hasValidCoords(currentUser?.currentLocation)
+      ? currentUser.currentLocation
+      : hasValidCoords(currentGps)
+      ? currentGps
+      : null
+  );
   const [form, setForm] = useState({
     category: 'Electrical work',
     experience: '2 Years',
     description: '',
     charges: '300',
-    location: currentGps?.address || 'Bengaluru',
+    location: currentGps?.address || '',
     isManualLocation: false,
     workingDays: 'Mon, Tue, Wed, Thu, Fri, Sat',
     timeSlots: '09:00 AM - 12:00 PM, 12:00 PM - 03:00 PM, 03:00 PM - 06:00 PM'
   });
   const [savingProfile, setSavingProfile] = useState(false);
-  const [reviewBooking, setReviewBooking] = useState(null);
-  const [rating, setRating] = useState(5);
-  const [comment, setComment] = useState('');
   const [feedback, setFeedback] = useState('');
 
   useEffect(() => {
@@ -71,13 +74,26 @@ export function ProviderDashboard() {
       .then((prof) => {
         if (prof) {
           setProfile(prof);
+          if (hasValidCoords(prof.locationDetails)) {
+            setLocationData(prof.locationDetails);
+          } else if (hasValidCoords(prof)) {
+            setLocationData({
+              latitude: Number(prof.latitude ?? prof.lat),
+              longitude: Number(prof.longitude ?? prof.lng),
+              address: prof.location || prof.locationText || 'Bengaluru',
+              fullAddress: prof.locationText || prof.location || 'Bengaluru',
+              area: prof.area || '',
+              city: prof.city || 'Bengaluru',
+              pincode: prof.pincode || ''
+            });
+          }
           setForm({
             category: prof.serviceType || prof.category || 'Electrical work',
             experience: prof.experience || '',
             description: prof.description || '',
             charges: String(prof.charges || 300),
-            location: prof.locationText || prof.location || currentGps?.address || 'Bengaluru',
-            isManualLocation: Boolean(prof.isManualLocation),
+            location: prof.locationText || prof.location || currentGps?.address || '',
+            isManualLocation: false,
             workingDays: Array.isArray(prof.workingDays) ? prof.workingDays.join(', ') : '',
             timeSlots: Array.isArray(prof.timeSlots) ? prof.timeSlots.join(', ') : ''
           });
@@ -115,6 +131,10 @@ export function ProviderDashboard() {
   const handleSaveProfile = async (e) => {
     e.preventDefault();
     if (!providerId) return;
+    if (!hasValidCoords(locationData)) {
+      setFeedback('Please select exact location from Maps');
+      return;
+    }
     try {
       setSavingProfile(true);
       const saved = await saveServiceProviderProfile(providerId, {
@@ -126,17 +146,22 @@ export function ProviderDashboard() {
         experience: form.experience,
         description: form.description,
         charges: Number(form.charges || 0),
-        location: form.location,
-        locationText: form.location,
-        isManualLocation: Boolean(form.isManualLocation),
+        location: locationData.address || locationData.fullAddress,
+        locationText: locationData.fullAddress || locationData.address,
+        latitude: locationData.latitude,
+        longitude: locationData.longitude,
+        area: locationData.area || '',
+        city: locationData.city || 'Bengaluru',
+        pincode: locationData.pincode || '',
+        locationDetails: locationData,
+        isManualLocation: false,
         workingDays: form.workingDays.split(',').map((s) => s.trim()).filter(Boolean),
         timeSlots: form.timeSlots.split(',').map((s) => s.trim()).filter(Boolean),
         availability: profile?.availability ?? true
       });
       setProfile(saved);
       setIsEditOpen(false);
-      setIsEditingLocation(false);
-      setFeedback('Service Provider profile saved to Firestore!');
+      setFeedback('Service Provider profile saved with exact pin!');
     } catch (err) {
       setFeedback(err?.message || 'Failed to save profile');
     } finally {
@@ -168,8 +193,8 @@ export function ProviderDashboard() {
     }
   };
 
-  const handleQuickSaveLocation = async () => {
-    if (!providerId || !quickLocText.trim()) return;
+  const handleQuickSaveLocation = async (loc) => {
+    if (!providerId || !hasValidCoords(loc)) return;
     try {
       setSavingProfile(true);
       const saved = await saveServiceProviderProfile(providerId, {
@@ -178,14 +203,21 @@ export function ProviderDashboard() {
         phone: profile?.phone || currentUser?.mobileNumber || currentUser?.phone || '',
         category: profile?.category || form.category,
         serviceType: profile?.serviceType || profile?.category || form.category,
-        location: quickLocText.trim(),
-        locationText: quickLocText.trim(),
-        isManualLocation: true
+        location: loc.address || loc.fullAddress,
+        locationText: loc.fullAddress || loc.address,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        area: loc.area || '',
+        city: loc.city || 'Bengaluru',
+        pincode: loc.pincode || '',
+        locationDetails: loc,
+        isManualLocation: false
       });
       setProfile(saved);
-      setForm((prev) => ({ ...prev, location: quickLocText.trim(), isManualLocation: true }));
+      setLocationData(loc);
+      setForm((prev) => ({ ...prev, location: loc.fullAddress || loc.address, isManualLocation: false }));
       setIsQuickLocOpen(false);
-      setFeedback('Service location updated!');
+      setFeedback('Exact service location updated!');
     } catch (err) {
       setFeedback(err?.message || 'Failed to update location');
     } finally {
@@ -200,27 +232,6 @@ export function ProviderDashboard() {
       setFeedback(`Booking ${newStatus}.`);
     } catch (err) {
       setFeedback(err?.message || 'Failed to update booking');
-    }
-  };
-
-  const handleSubmitReview = async (e) => {
-    e.preventDefault();
-    if (!reviewBooking) return;
-    try {
-      await submitReview({
-        bookingId: reviewBooking.bookingId || reviewBooking.id,
-        fromUserId: providerId,
-        fromUserName: currentUser?.fullName || 'Service Provider',
-        toUserId: reviewBooking.customerId,
-        rating,
-        comment
-      });
-      setReviewBooking(null);
-      setComment('');
-      setRating(5);
-      setFeedback('Review submitted!');
-    } catch (err) {
-      setFeedback(err?.message || 'Failed to submit review');
     }
   };
 
@@ -247,10 +258,7 @@ export function ProviderDashboard() {
               <span>{profile ? `₹${profile.charges || 0} • ${profile.locationText || profile.location || 'Bengaluru'}` : 'Tap Edit to publish your service'}</span>
               <button
                 type="button"
-                onClick={() => {
-                  setQuickLocText(profile?.locationText || profile?.location || form.location || 'Bengaluru');
-                  setIsQuickLocOpen(!isQuickLocOpen);
-                }}
+                onClick={() => setIsQuickLocOpen(!isQuickLocOpen)}
                 className="px-2 py-0.5 bg-white/20 hover:bg-white/30 text-white rounded-md text-[10px] font-extrabold"
               >
                 Change
@@ -288,22 +296,14 @@ export function ProviderDashboard() {
         )}
 
         {isQuickLocOpen && (
-          <div className="bg-white/15 rounded-xl p-2.5 flex items-center gap-2">
-            <input
-              type="text"
-              value={quickLocText}
-              onChange={(e) => setQuickLocText(e.target.value)}
-              placeholder="Hessarghatta, Doddaballapura, Chikkaballapura, Rajanukunte, Yelahanka..."
-              className="flex-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-900 bg-white outline-none"
+          <div className="bg-white rounded-xl p-3 text-slate-900">
+            <ExactLocationPicker
+              value={locationData}
+              onChange={handleQuickSaveLocation}
+              label="Service Area / Work Location *"
+              helperText="Pick exact location via GPS or Maps."
+              mapTitle="Set Service Area Location"
             />
-            <button
-              type="button"
-              disabled={savingProfile || !quickLocText.trim()}
-              onClick={handleQuickSaveLocation}
-              className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg text-xs font-black shrink-0"
-            >
-              Save
-            </button>
           </div>
         )}
 
@@ -427,14 +427,16 @@ export function ProviderDashboard() {
                   </button>
                 )}
 
-                {b.status === 'Completed' && (
-                  <button
-                    type="button"
-                    onClick={() => setReviewBooking(b)}
-                    className="flex-1 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1"
-                  >
-                    <Star size={14} /> Rate Customer
-                  </button>
+                {String(b.status || '').toUpperCase() === 'COMPLETED' && (
+                  (b.reviewedByCustomer || b.customerRating) ? (
+                    <div className="flex-1 py-2 px-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs font-bold flex items-center justify-center gap-1">
+                      Customer rated you: {'★'.repeat(Math.min(5, Math.max(1, Number(b.customerRating || 5))))}
+                    </div>
+                  ) : (
+                    <div className="flex-1 py-2 px-3 bg-slate-50 border border-slate-200 text-slate-500 rounded-xl text-xs font-bold text-center">
+                      Waiting for customer review
+                    </div>
+                  )
                 )}
               </div>
             </div>
@@ -546,33 +548,16 @@ export function ProviderDashboard() {
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                 />
               </div>
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">Service Location</label>
-                <div className="p-2.5 rounded-xl border border-slate-300 bg-slate-50 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-slate-800 truncate">
-                      Location: {form.location}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setIsEditingLocation(!isEditingLocation)}
-                      className="px-2.5 py-1 bg-white border border-blue-200 text-blue-700 rounded-lg text-[11px] font-extrabold shrink-0"
-                    >
-                      {isEditingLocation ? 'Done' : 'Change'}
-                    </button>
-                  </div>
-                  {isEditingLocation && (
-                    <input
-                      type="text"
-                      required
-                      value={form.location}
-                      onChange={(e) => setForm({ ...form, location: e.target.value, isManualLocation: true })}
-                      placeholder="Hessarghatta, Doddaballapura, Chikkaballapura, Rajanukunte, Yelahanka..."
-                      className="w-full px-3 py-2 border border-blue-300 rounded-xl bg-white text-slate-900 outline-none"
-                    />
-                  )}
-                </div>
-              </div>
+              <ExactLocationPicker
+                value={locationData}
+                onChange={(loc) => {
+                  setLocationData(loc);
+                  setForm((prev) => ({ ...prev, location: loc.fullAddress || loc.address, isManualLocation: false }));
+                }}
+                label="Service Location *"
+                helperText="Required: Choose Use My Current Location or Set from Maps."
+                mapTitle="Set Service Location"
+              />
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Working Days</label>
                 <input
@@ -599,42 +584,6 @@ export function ProviderDashboard() {
               className="w-full py-3 bg-purple-700 hover:bg-purple-800 text-white font-black rounded-xl text-xs"
             >
               {savingProfile ? 'Saving...' : 'Save Service Profile'}
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* Review Modal */}
-      {reviewBooking && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <form onSubmit={handleSubmitReview} className="bg-white rounded-3xl w-full max-w-sm p-5 space-y-3 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="font-black text-base text-slate-900">Rate Customer</h3>
-              <button type="button" onClick={() => setReviewBooking(null)} className="p-1.5 bg-slate-100 rounded-full">
-                <X size={16} />
-              </button>
-            </div>
-            <div className="flex gap-2 justify-center py-1">
-              {[1, 2, 3, 4, 5].map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  onClick={() => setRating(n)}
-                  className={`p-2 rounded-xl border ${rating >= n ? 'bg-amber-100 border-amber-400 text-amber-600' : 'bg-slate-50 border-slate-200 text-slate-400'}`}
-                >
-                  <Star size={20} fill={rating >= n ? 'currentColor' : 'none'} />
-                </button>
-              ))}
-            </div>
-            <textarea
-              rows={2}
-              value={comment}
-              onChange={(e) => setComment(e.target.value)}
-              placeholder="Write a review..."
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
-            />
-            <button type="submit" className="w-full py-3 bg-amber-500 text-white font-black rounded-xl text-xs">
-              Submit Review
             </button>
           </form>
         </div>

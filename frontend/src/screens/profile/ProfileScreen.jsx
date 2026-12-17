@@ -2,13 +2,18 @@ import React, { useState, useEffect } from 'react';
 import { User, ShieldCheck, Star, MapPin, Globe, PlusCircle, Check, LogOut, ArrowRightLeft, Briefcase, Award, Wallet, ArrowLeft } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
-import { api } from '../../services/api';
-import { getWorkerProfile, getEmployerProfile, getWorkerStats, subscribeWorkerApplications } from '../../services/firestoreService';
+import { api, upsertLocalDemoUser } from '../../services/api';
+import { getWorkerProfile, getEmployerProfile, getWorkerStats, subscribeWorkerApplications, getReviewsForUser, saveWorkerProfile } from '../../services/firestoreService';
+import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
+import { db } from '../../firebase';
 import { SmartAddRoleModal } from '../../components/SmartAddRoleModal';
 import { NewUserBadge } from '../../components/NewUserBadge';
+import { ExactLocationPicker } from '../../components/ExactLocationPicker';
+import { ClickableMapLocation } from '../../components/ClickableMapLocation';
+import { AVAILABILITY_OPTIONS, normalizeAvailability, formatAvailabilityLabel } from '../../utils/availabilityUtils';
 
 export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDemoSwitcher }) {
-  const { currentUser, activeRole, switchRole, registerRole, currentGps, roleProfiles, logout } = useAuth();
+  const { currentUser, activeRole, switchRole, registerRole, currentGps, setManualGpsLocation, roleProfiles, logout } = useAuth();
   const { currentLang } = useLanguage();
   const isKn = currentLang === 'kn';
   const [reviews, setReviews] = useState([]);
@@ -18,6 +23,13 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
   const [totalEarnings, setTotalEarnings] = useState(0);
   const [avatarLoadError, setAvatarLoadError] = useState(false);
   const [addRoleTarget, setAddRoleTarget] = useState(null);
+  const [hasWhatsApp, setHasWhatsApp] = useState(
+    currentUser?.hasWhatsApp !== undefined ? Boolean(currentUser.hasWhatsApp) : true
+  );
+  const [savingWhatsApp, setSavingWhatsApp] = useState(false);
+  const [editingLocation, setEditingLocation] = useState(false);
+  const [savingLocation, setSavingLocation] = useState(false);
+  const [locationSavedMsg, setLocationSavedMsg] = useState('');
 
   const userId = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
   const avatarPhoto = currentUser?.profilePhoto || currentUser?.photoUrl || workerProfile?.profilePhoto || '';
@@ -36,7 +48,12 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
   useEffect(() => {
     if (!userId) return;
     loadReviews();
-    getWorkerProfile(userId).then((wp) => setWorkerProfile(wp)).catch(() => { });
+    getWorkerProfile(userId).then((wp) => {
+      setWorkerProfile(wp);
+      if (wp && typeof wp.hasWhatsApp === 'boolean') {
+        setHasWhatsApp(wp.hasWhatsApp);
+      }
+    }).catch(() => { });
     getEmployerProfile(userId).then((ep) => setEmployerProfile(ep)).catch(() => { });
     getWorkerStats(userId).then((st) => setWorkerStats(st)).catch(() => { });
     const unsub = subscribeWorkerApplications(userId, (apps) => {
@@ -45,19 +62,101 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
         .reduce((sum, a) => sum + Number(a.salary || a.dailyWage || 0), 0);
       setTotalEarnings(earned);
     });
-    return () => unsub();
+    const handleSaveProfileLocation = async (loc) => {
+    setManualGpsLocation(loc);
+    setLocationSavedMsg('');
+    if (!userId) return;
+    try {
+      setSavingLocation(true);
+      upsertLocalDemoUser({
+        ...currentUser,
+        currentLocation: loc
+      });
+      await Promise.all([
+        setDoc(doc(db, 'users', String(userId)), { currentLocation: loc, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {}),
+        workerProfile
+          ? saveWorkerProfile(userId, {
+              ...workerProfile,
+              preferredLocation: loc.fullAddress || loc.address,
+              location: loc.address,
+              latitude: loc.latitude,
+              longitude: loc.longitude,
+              locationDetails: loc
+            }).catch(() => {})
+          : Promise.resolve()
+      ]);
+      setEditingLocation(false);
+      setLocationSavedMsg('Exact location updated!');
+      setTimeout(() => setLocationSavedMsg(''), 3000);
+    } finally {
+      setSavingLocation(false);
+    }
+  };
+
+  return () => unsub();
   }, [userId]);
 
   const loadReviews = async () => {
     try {
-      const res = await api.getUserReviews(currentUser.id);
+      const firestoreRevs = await getReviewsForUser(userId).catch(() => []);
+      if (Array.isArray(firestoreRevs) && firestoreRevs.length > 0) {
+        setReviews(firestoreRevs);
+        return;
+      }
+      const res = await api.getUserReviews(userId || currentUser?.id);
       setReviews(res.reviews || []);
     } catch (e) {
       console.warn(e.message);
     }
   };
 
+  const handleToggleWhatsApp = async (nextVal) => {
+    setHasWhatsApp(nextVal);
+    if (!userId) return;
+    try {
+      setSavingWhatsApp(true);
+      await Promise.all([
+        setDoc(doc(db, 'users', String(userId)), { hasWhatsApp: nextVal, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {}),
+        saveWorkerProfile(userId, { ...(workerProfile || {}), hasWhatsApp: nextVal }).catch(() => {})
+      ]);
+      setWorkerProfile((prev) => (prev ? { ...prev, hasWhatsApp: nextVal } : prev));
+    } finally {
+      setSavingWhatsApp(false);
+    }
+  };
+
   const allAvailableRoles = ['WORKER', 'EMPLOYER', 'CUSTOMER', 'SERVICE_PROVIDER'];
+
+  const handleSaveProfileLocation = async (loc) => {
+    setManualGpsLocation(loc);
+    setLocationSavedMsg('');
+    if (!userId) return;
+    try {
+      setSavingLocation(true);
+      upsertLocalDemoUser({
+        ...currentUser,
+        currentLocation: loc
+      });
+      await Promise.all([
+        setDoc(doc(db, 'users', String(userId)), { currentLocation: loc, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {}),
+        workerProfile
+          ? saveWorkerProfile(userId, {
+              ...workerProfile,
+              preferredLocation: loc.fullAddress || loc.address,
+              location: loc.address,
+              latitude: loc.latitude,
+              longitude: loc.longitude,
+              locationDetails: loc
+            }).catch(() => {})
+          : Promise.resolve()
+      ]);
+      setEditingLocation(false);
+      setLocationSavedMsg('Exact location updated!');
+      setTimeout(() => setLocationSavedMsg(''), 3000);
+    } finally {
+      setSavingLocation(false);
+    }
+  };
 
   return (
     <div className="p-4 space-y-4 overflow-y-auto">
@@ -98,10 +197,39 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
           +91 {currentUser?.mobileNumber || currentUser?.phone || 'N/A'}
         </span>
 
-        <span className="text-xs text-slate-600 flex items-center gap-1 mt-1 font-semibold">
-          <MapPin size={13} className="text-red-500" />
-          {currentUser?.currentLocation?.address || workerProfile?.preferredLocation || 'Bengaluru'}
-        </span>
+        <div className="mt-1 flex flex-col items-center gap-1">
+          <ClickableMapLocation
+            location={currentUser?.currentLocation?.fullAddress || currentUser?.currentLocation?.address || workerProfile?.preferredLocation || 'Bengaluru'}
+            latitude={currentUser?.currentLocation?.latitude ?? workerProfile?.latitude}
+            longitude={currentUser?.currentLocation?.longitude ?? workerProfile?.longitude}
+            className="text-xs font-semibold justify-center"
+          />
+          <button
+            type="button"
+            onClick={() => setEditingLocation((v) => !v)}
+            className="text-[11px] font-black text-blue-600 hover:text-blue-800 underline"
+          >
+            {editingLocation ? 'Cancel Edit Location' : 'Edit Location (GPS / Maps)'}
+          </button>
+          {locationSavedMsg && (
+            <span className="text-[11px] font-bold text-emerald-700">{locationSavedMsg}</span>
+          )}
+        </div>
+
+        {editingLocation && (
+          <div className="w-full mt-3 pt-3 border-t border-slate-200 text-left">
+            <ExactLocationPicker
+              value={currentUser?.currentLocation || currentGps}
+              onChange={handleSaveProfileLocation}
+              label="Update Your Location"
+              helperText="Pick exact location using GPS or Maps."
+              mapTitle="Update Profile Location"
+            />
+            {savingLocation && (
+              <p className="text-[11px] font-bold text-blue-600 mt-1">Saving location...</p>
+            )}
+          </div>
+        )}
 
         <span className="text-[11px] text-slate-500 mt-1 font-medium">
           Gender: <strong className="text-slate-700">{currentUser?.gender || 'Not specified'}</strong>
@@ -110,7 +238,10 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
         {/* Current Active Role Badge */}
         <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1 bg-green-50 text-green-800 rounded-full text-xs font-black border border-green-200">
           <ShieldCheck size={14} className="text-green-600" />
-          <span>{isKn ? 'ಸಕ್ರಿಯ ಪಾತ್ರ:' : 'Active Role:'} {activeRole || 'USER'}</span>
+          <span>
+            {isKn ? 'ಸಕ್ರಿಯ ಪಾತ್ರ:' : 'Active Role:'}{' '}
+            {activeRole || currentUser?.roles?.[0] || 'WORKER'}
+          </span>
         </div>
       </div>
 
@@ -130,9 +261,65 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
                 ? workerProfile.skills.join(', ')
                 : workerProfile.skills || 'Not specified'}
             </p>
+            <div className="pt-1 flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-900">Availability:</span>
+              <select
+                value={normalizeAvailability(workerProfile.availability)}
+                onChange={async (e) => {
+                  const nextAvail = normalizeAvailability(e.target.value);
+                  setWorkerProfile((prev) => ({ ...prev, availability: nextAvail }));
+                  await saveWorkerProfile(userId, { ...workerProfile, availability: nextAvail }).catch(() => {});
+                }}
+                className="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 text-xs font-bold text-slate-900 outline-none"
+                aria-label="Worker Availability"
+              >
+                {AVAILABILITY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
       )}
+
+      {/* WhatsApp OTP Delivery Preference */}
+      <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-2 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="font-black text-slate-900">
+            Is WhatsApp on this same number? / WhatsApp ಇದೆಯೇ?
+          </span>
+          {savingWhatsApp && <span className="text-[10px] text-slate-400">Saving...</span>}
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => handleToggleWhatsApp(true)}
+            className={`py-2 px-3 rounded-xl border-2 font-black transition-all ${
+              hasWhatsApp
+                ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                : 'border-slate-200 bg-white text-slate-600'
+            }`}
+          >
+            Yes (ಹೌದು)
+          </button>
+          <button
+            type="button"
+            onClick={() => handleToggleWhatsApp(false)}
+            className={`py-2 px-3 rounded-xl border-2 font-black transition-all ${
+              !hasWhatsApp
+                ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                : 'border-slate-200 bg-white text-slate-600'
+            }`}
+          >
+            No (ಇಲ್ಲ)
+          </button>
+        </div>
+        <p className="text-[11px] font-bold text-slate-600">
+          {hasWhatsApp
+            ? 'If Yes, you will get: WhatsApp + Call'
+            : 'If No, you will get: SMS + Call'}
+        </p>
+      </div>
 
       {/* Employer Profile Details */}
       {employerProfile && (
@@ -198,8 +385,8 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
 
         <p className="text-[11px] text-slate-500">
           {isKn
-            ? 'ನೀವು ಒಂದೇ ಖಾತೆಯಲ್ಲಿ ಯಾವುದೇ ಪಾತ್ರಕ್ಕೆ ಬದಲಾಯಿಸಬಹುದು ಅಥವಾ ಹೊಸ ಪಾತ್ರ ಸೇರಿಸಬಹುದು:'
-            : 'Switch to any role or add a new role on this same account:'}
+            ? 'ನೀವು ಒಂದೇ ಖಾತೆಯಲ್ಲಿ 2ನೇ ಪಾತ್ರವನ್ನು ಸೇರಿಸಬಹುದು ಅಥವಾ ಬದಲಾಯಿಸಬಹುದು:'
+            : 'Switch roles or add an additional role on this account:'}
         </p>
 
         <div className="grid grid-cols-2 gap-2">
@@ -207,7 +394,38 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
             const isUnlocked = currentUser?.roles?.includes(role);
             const isActive = activeRole === role;
 
-            return (
+            const handleSaveProfileLocation = async (loc) => {
+    setManualGpsLocation(loc);
+    setLocationSavedMsg('');
+    if (!userId) return;
+    try {
+      setSavingLocation(true);
+      upsertLocalDemoUser({
+        ...currentUser,
+        currentLocation: loc
+      });
+      await Promise.all([
+        setDoc(doc(db, 'users', String(userId)), { currentLocation: loc, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {}),
+        workerProfile
+          ? saveWorkerProfile(userId, {
+              ...workerProfile,
+              preferredLocation: loc.fullAddress || loc.address,
+              location: loc.address,
+              latitude: loc.latitude,
+              longitude: loc.longitude,
+              locationDetails: loc
+            }).catch(() => {})
+          : Promise.resolve()
+      ]);
+      setEditingLocation(false);
+      setLocationSavedMsg('Exact location updated!');
+      setTimeout(() => setLocationSavedMsg(''), 3000);
+    } finally {
+      setSavingLocation(false);
+    }
+  };
+
+  return (
               <button
                 key={role}
                 onClick={() => {
@@ -258,14 +476,16 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
             {reviews.map((rev) => (
               <div key={rev.id} className="p-2.5 bg-slate-50 rounded-xl border border-slate-100 text-xs">
                 <div className="flex items-center justify-between mb-1">
-                  <span className="font-bold text-slate-800">{rev.authorName}</span>
+                  <span className="font-bold text-slate-800">{rev.authorName || rev.fromUserName || 'Customer'}</span>
                   <div className="flex text-amber-500">
-                    {'★'.repeat(rev.rating)}
+                    {'★'.repeat(Math.min(5, Math.max(1, Number(rev.rating || 5))))}
                   </div>
                 </div>
-                <p className="text-[11px] text-slate-600 italic">"{rev.reviewText}"</p>
+                {(rev.reviewText || rev.comment) && (
+                  <p className="text-[11px] text-slate-600 italic">"{rev.reviewText || rev.comment}"</p>
+                )}
                 <span className="text-[9px] text-slate-400 block mt-1">
-                  {new Date(rev.createdAt).toLocaleDateString()} (Transaction Verified ✓)
+                  {new Date(rev.createdAtIso || rev.createdAt || Date.now()).toLocaleDateString()} (Transaction Verified ✓)
                 </span>
               </div>
             ))}

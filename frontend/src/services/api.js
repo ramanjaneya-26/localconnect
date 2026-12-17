@@ -150,6 +150,30 @@ export const api = {
     const jobs = readJson(LOCAL_JOBS_KEY, []).filter((j) => !employerId || j.employerId === employerId);
     return { jobs };
   },
+  deleteJob: async (jobId, employerId) => {
+    const jobs = readJson(LOCAL_JOBS_KEY, []);
+    const target = jobs.find((j) => String(j.id) === String(jobId) || String(j.postId) === String(jobId));
+    if (target && employerId && target.employerId && String(target.employerId) !== String(employerId)) {
+      throw new Error('You can only delete your own jobs.');
+    }
+    const remaining = jobs.filter((j) => String(j.id) !== String(jobId) && String(j.postId) !== String(jobId));
+    writeJson(LOCAL_JOBS_KEY, remaining);
+    return { deleted: true };
+  },
+  closeJob: async (jobId, employerId) => {
+    const jobs = readJson(LOCAL_JOBS_KEY, []);
+    const updated = jobs.map((j) => {
+      if (String(j.id) === String(jobId) || String(j.postId) === String(jobId)) {
+        if (employerId && j.employerId && String(j.employerId) !== String(employerId)) {
+          throw new Error('You can only close your own jobs.');
+        }
+        return { ...j, status: 'CLOSED' };
+      }
+      return j;
+    });
+    writeJson(LOCAL_JOBS_KEY, updated);
+    return { closed: true };
+  },
   getJobApplicants: async () => ({ applicants: [] }),
   confirmWorkerForJob: async () => ({ success: true }),
 

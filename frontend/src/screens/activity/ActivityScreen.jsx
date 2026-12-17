@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { ClipboardList, KeyRound, CheckCircle2, MapPin, CreditCard, Clock, RefreshCw } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
+import { ClickableMapLocation, GetDirectionsButton } from '../../components/ClickableMapLocation';
 import { api } from '../../services/api';
 import { MeetingOtpModal } from '../../components/MeetingOtpModal';
 import { PaymentModal } from '../../components/PaymentModal';
@@ -115,6 +116,26 @@ export function ActivityScreen({ onOpenChat }) {
                         <span>{isKn ? 'ದಿನಾಂಕ:' : 'Date:'} {job.workDate}</span>
                         <span className="font-bold text-green-700">{isKn ? 'ದಿನಗೂಲಿ:' : 'Daily Wage:'} ₹{job.wagePerWorker}</span>
                       </div>
+
+                      {(job.workplaceAddress || job.location || job.latitude) && (
+                        <div className="flex items-center justify-between gap-2 text-xs pt-1">
+                          <ClickableMapLocation
+                            location={job.workplaceAddress || job.location || ''}
+                            latitude={job.latitude ?? job.lat}
+                            longitude={job.longitude ?? job.lng}
+                            fallback="Exact Pin"
+                            truncate
+                            className="font-semibold"
+                          />
+                          <GetDirectionsButton
+                            latitude={job.latitude ?? job.lat}
+                            longitude={job.longitude ?? job.lng}
+                            fallbackLocation={job.workplaceAddress || job.location || ''}
+                            label="Get Directions"
+                            className="shrink-0"
+                          />
+                        </div>
+                      )}
 
                       {/* PHYSICAL MEETING OTP BUTTON FOR WORKER (Section 5.A) */}
                       {isAwaitingMeeting && (

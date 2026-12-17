@@ -58,7 +58,7 @@ export function AppHeader({
       case 'ADMIN':
         return { label: t('header.roles.ADMIN'), bg: 'bg-rose-100 text-rose-800 border-rose-300' };
       default:
-        return { label: t('header.roles.GUEST'), bg: 'bg-slate-100 text-slate-800 border-slate-300' };
+        return { label: role || t('header.roles.WORKER'), bg: 'bg-emerald-100 text-emerald-800 border-emerald-300' };
     }
   };
 

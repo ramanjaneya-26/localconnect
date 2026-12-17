@@ -37,18 +37,24 @@ import { AdminDashboard } from './screens/admin/AdminDashboard';
 import { NotificationsScreen } from './screens/notifications/NotificationsScreen';
 
 export default function App() {
-  const { currentUser, activeRole } = useAuth();
+  const { currentUser, activeRole, loading: authLoading } = useAuth();
   const { currentLang, setLanguage } = useLanguage();
 
   // Navigation states
   const [activeTab, setActiveTab] = useState('home'); // 'home', 'find', 'activity', 'messages', 'profile', 'admin'
   const [subScreen, setSubScreen] = useState(null); // 'post_job', 'job_applicants', 'request_service', null
   const [selectedJobId, setSelectedJobId] = useState(null);
+  const [highlightApplicantId, setHighlightApplicantId] = useState(null);
+  const [editingJob, setEditingJob] = useState(null);
+  const [selectedChatThread, setSelectedChatThread] = useState(null);
+  const [deepLinkJobId, setDeepLinkJobId] = useState(null);
+  const [deepLinkToast, setDeepLinkToast] = useState('');
   const [preferredJobFilter, setPreferredJobFilter] = useState(null);
 
-  // Reset explicit post-registration filter override when switching accounts
+  // Reset explicit post-registration filter override and chat selection when switching accounts
   useEffect(() => {
     setPreferredJobFilter(null);
+    setSelectedChatThread(null);
   }, [currentUser?.id]);
 
   // Reset to home tab whenever activeRole changes so role-specific views update cleanly
@@ -58,11 +64,39 @@ export default function App() {
   }, [activeRole]);
 
   // Onboarding flow state
-  // 'lang_select' is the VERY FIRST page on launch (cannot be skipped)
-  const [onboardingStep, setOnboardingStep] = useState('lang_select');
+  // App opens directly on Login / Register screen when unauthenticated (no Guest mode)
+  const [onboardingStep, setOnboardingStep] = useState('common_reg');
   const [langReturnTo, setLangReturnTo] = useState(null); // null | 'app' | 'common_reg'
   const [pendingRoleForOnboarding, setPendingRoleForOnboarding] = useState(null);
   const [selectedSide, setSelectedSide] = useState(null); // 'NEED_WORK' or 'NEED_WORKERS'
+
+  const VALID_APP_ROLES = ['WORKER', 'EMPLOYER', 'CUSTOMER', 'SERVICE_PROVIDER', 'ADMIN'];
+  const hasValidRole = Boolean(activeRole && VALID_APP_ROLES.includes(String(activeRole).toUpperCase()));
+
+  // Route Guard / Auth Guard: block unauthenticated or role-less users from entering app
+  useEffect(() => {
+    if (authLoading) return;
+    if (!currentUser) {
+      if (onboardingStep !== 'lang_select' && onboardingStep !== 'common_reg') {
+        setOnboardingStep('common_reg');
+      }
+      return;
+    }
+    if (!hasValidRole) {
+      const inRoleFlow =
+        onboardingStep === 'role_select' ||
+        onboardingStep === 'sub_options' ||
+        (onboardingStep && onboardingStep.startsWith('role_reg_'));
+      if (!inRoleFlow) {
+        setOnboardingStep('role_select');
+      }
+      return;
+    }
+    // Authenticated user with valid role: allow normal app if we were on common_reg
+    if (onboardingStep === 'common_reg') {
+      setOnboardingStep(null);
+    }
+  }, [authLoading, currentUser, hasValidRole, onboardingStep]);
 
   // Modals state
   const [isLocationModalOpen, setIsLocationModalOpen] = useState(false);
@@ -108,7 +142,14 @@ export default function App() {
       case 'EMPLOYER':
         return (
           <EmployerDashboard
-            onNavigateToPostJob={() => setSubScreen('post_job')}
+            onNavigateToPostJob={() => {
+              setEditingJob(null);
+              setSubScreen('post_job');
+            }}
+            onEditJob={(job) => {
+              setEditingJob(job);
+              setSubScreen('post_job');
+            }}
             onViewApplicants={(jobId) => {
               setSelectedJobId(jobId);
               setSubScreen('job_applicants');
@@ -148,8 +189,15 @@ export default function App() {
     if (subScreen === 'post_job') {
       return (
         <PostJobScreen
-          onDone={() => setSubScreen(null)}
-          onBack={() => setSubScreen(null)}
+          editingJob={editingJob}
+          onDone={() => {
+            setEditingJob(null);
+            setSubScreen(null);
+          }}
+          onBack={() => {
+            setEditingJob(null);
+            setSubScreen(null);
+          }}
         />
       );
     }
@@ -158,11 +206,18 @@ export default function App() {
       return (
         <JobApplicantsScreen
           jobId={selectedJobId}
+          highlightApplicantId={highlightApplicantId}
           onBack={() => {
             setSubScreen(null);
             setSelectedJobId(null);
+            setHighlightApplicantId(null);
           }}
           onApplicantConfirmed={() => {}}
+          onOpenChat={(thread) => {
+            setSelectedChatThread(thread || null);
+            setSubScreen(null);
+            setActiveTab('messages');
+          }}
         />
       );
     }
@@ -177,7 +232,36 @@ export default function App() {
     }
 
     if (subScreen === 'notifications') {
-      return <NotificationsScreen onBack={() => setSubScreen(null)} />;
+      return (
+        <NotificationsScreen
+          onBack={() => setSubScreen(null)}
+          onNavigate={(route) => {
+            if (!route) return;
+            if (route.kind === 'worker_job') {
+              setDeepLinkToast('');
+              setDeepLinkJobId(route.jobId);
+              setSubScreen(null);
+              setActiveTab('find');
+            } else if (route.kind === 'worker_jobs_list') {
+              setDeepLinkJobId(null);
+              setDeepLinkToast('Job not found / may have been deleted');
+              setSubScreen(null);
+              setActiveTab('find');
+            } else if (route.kind === 'employer_applicants') {
+              setSelectedJobId(route.jobId);
+              setHighlightApplicantId(route.applicationId || null);
+              setSubScreen('job_applicants');
+            } else if (route.kind === 'employer_home') {
+              setSubScreen(null);
+              setActiveTab('home');
+            } else if (route.kind === 'chat') {
+              setSelectedChatThread(route.thread || null);
+              setSubScreen(null);
+              setActiveTab('messages');
+            }
+          }}
+        />
+      );
     }
 
     // 2. Main Tab Views
@@ -210,8 +294,17 @@ export default function App() {
           return (
             <JobsListScreen
               defaultFilter={preferredJobFilter}
+              initialJobId={deepLinkJobId}
+              initialToast={deepLinkToast}
+              onClearInitialJob={() => {
+                setDeepLinkJobId(null);
+                setDeepLinkToast('');
+              }}
               onBack={() => setActiveTab('home')}
-              onOpenChat={() => setActiveTab('messages')}
+              onOpenChat={(thread) => {
+                setSelectedChatThread(thread || null);
+                setActiveTab('messages');
+              }}
             />
           );
         }
@@ -222,10 +315,8 @@ export default function App() {
       case 'messages':
         return (
           <ChatScreen
-            contextId="job_001"
-            receiverId="usr_rajesh_builder"
-            receiverName="Rajesh Kumar"
-            title="Commercial Site Concrete & Helpers"
+            initialThread={selectedChatThread}
+            onClearInitialThread={() => setSelectedChatThread(null)}
           />
         );
 
@@ -255,8 +346,20 @@ export default function App() {
 
   return (
     <AndroidDeviceFrame onBack={handleAndroidBack}>
-      {/* ONBOARDING FLOW OVERLAY */}
-      {onboardingStep === 'lang_select' ? (
+      {/* ONBOARDING & AUTH GUARD OVERLAY */}
+      {!currentUser && onboardingStep !== 'lang_select' ? (
+        <CommonRegisterScreen
+          onBack={() => {
+            setLangReturnTo('common_reg');
+            setOnboardingStep('lang_select');
+          }}
+          onComplete={() => setOnboardingStep('role_select')}
+          onLoginSuccess={() => {
+            setOnboardingStep(null);
+            setActiveTab('home');
+          }}
+        />
+      ) : onboardingStep === 'lang_select' ? (
         <LanguageSelectScreen
           onSelectLanguage={(langCode) => {
             // Save in localStorage as 'appLanguage' AND in LanguageContext
@@ -286,9 +389,8 @@ export default function App() {
             setActiveTab('home');
           }}
         />
-      ) : onboardingStep === 'role_select' ? (
+      ) : onboardingStep === 'role_select' || (currentUser && !hasValidRole && onboardingStep !== 'sub_options' && !(onboardingStep && onboardingStep.startsWith('role_reg_'))) ? (
         <RoleSelectScreen
-          onBack={() => setOnboardingStep('lang_select')}
           onSelectSide={(side) => {
             setSelectedSide(side);
             setOnboardingStep('sub_options');

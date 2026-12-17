@@ -20,6 +20,8 @@ import {
 import { useAuth, BENGALURU_LOCATIONS } from '../../context/AuthContext';
 import { mapServiceToProfession } from '../../utils/providerDisplay';
 import { NewUserBadge } from '../../components/NewUserBadge';
+import { ExactLocationPicker } from '../../components/ExactLocationPicker';
+import { hasValidCoords } from '../../utils/locationUtils';
 import { useLanguage } from '../../context/LanguageContext';
 import {
   createServiceBooking,
@@ -313,10 +315,15 @@ export function BookServiceForm({ provider, onComplete, onDone, onBack }) {
   // 2. Description - textarea
   const [description, setDescription] = useState('');
 
-  // 3. Location - text, pre-filled
-  const [location, setLocation] = useState(
-    currentUser?.currentLocation?.address || currentGps?.address || 'HSR Layout Sector 2, Bengaluru'
+  // 3. Exact Service Location (GPS or Map Pin ONLY)
+  const [locationData, setLocationData] = useState(
+    hasValidCoords(currentUser?.currentLocation)
+      ? currentUser.currentLocation
+      : hasValidCoords(currentGps)
+      ? currentGps
+      : null
   );
+  const location = locationData?.fullAddress || locationData?.address || '';
 
   // Visit Date (selected AFTER consultation is booked)
   const [visitDate, setVisitDate] = useState(allowedDates[0] || '');
@@ -348,7 +355,9 @@ export function BookServiceForm({ provider, onComplete, onDone, onBack }) {
   useEffect(() => {
     if (!showProvidersStep) return;
     setProvidersLoading(true);
-    const userCoords = resolveCoords(location, currentGps);
+    const userCoords = hasValidCoords(locationData)
+      ? { latitude: locationData.latitude, longitude: locationData.longitude }
+      : resolveCoords(location, currentGps);
 
     const unsub = subscribeServiceProviders('All', (firestoreList) => {
       const sourceList = firestoreList.length > 0 ? firestoreList : DEMO_PROVIDERS;
@@ -469,8 +478,8 @@ export function BookServiceForm({ provider, onComplete, onDone, onBack }) {
       setErrorMsg('2. Description is required. Please describe the problem or service needed.');
       return;
     }
-    if (!location.trim()) {
-      setErrorMsg('3. Location is required. Please confirm your service address.');
+    if (!hasValidCoords(locationData)) {
+      setErrorMsg('Please select exact location from Maps');
       return;
     }
 
@@ -491,7 +500,9 @@ export function BookServiceForm({ provider, onComplete, onDone, onBack }) {
       }
     }
 
-    const userCoords = resolveCoords(location, currentGps);
+    const userCoords = hasValidCoords(locationData)
+      ? { latitude: locationData.latitude, longitude: locationData.longitude }
+      : resolveCoords(location, currentGps);
     const dist =
       resolvedProvider.distanceKm !== undefined
         ? resolvedProvider.distanceKm
@@ -1430,31 +1441,18 @@ export function BookServiceForm({ provider, onComplete, onDone, onBack }) {
         </div>
 
         {/* ====================================================================
-            FIELD 3: Location - text, pre-filled
+            FIELD 3: Exact Service Location (GPS / Map Pin Only)
             ==================================================================== */}
-        <div>
-          <label className="text-xs font-bold text-slate-800 block mb-1">
-            3. {t('forms.bookService.locationLabel') || 'Location (pre-filled, editable)'} *
-          </label>
-          <div className="relative">
-            <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-slate-400">
-              <MapPin size={16} />
-            </span>
-            <input
-              type="text"
-              value={location}
-              onChange={(e) => {
-                setLocation(e.target.value);
-                setErrorMsg('');
-              }}
-              placeholder="Enter service location address"
-              className="w-full pl-9 pr-3 py-2.5 border-2 border-slate-200 rounded-xl focus:border-amber-500 focus:outline-none text-xs font-semibold text-slate-800"
-            />
-          </div>
-          <span className="text-[10px] text-slate-400 block mt-1">
-            Pre-filled from your profile or GPS location. You can edit this anytime.
-          </span>
-        </div>
+        <ExactLocationPicker
+          value={locationData}
+          onChange={(loc) => {
+            setLocationData(loc);
+            setErrorMsg('');
+          }}
+          label={`3. ${t('forms.bookService.locationLabel') || 'Service Location'} *`}
+          helperText="Required: Choose Use My Current Location or Set from Maps."
+          mapTitle="Set Exact Service Location"
+        />
 
         {/* Validation Error Message */}
         {errorMsg && (

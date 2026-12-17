@@ -3,6 +3,8 @@ import { ArrowRight, ArrowLeft, RefreshCw, AlertCircle, MapPin } from 'lucide-re
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { RegistrationSuccessScreen } from '../../components/RegistrationSuccessScreen';
+import { ExactLocationPicker } from '../../components/ExactLocationPicker';
+import { hasValidCoords } from '../../utils/locationUtils';
 
 const DEFAULT_SERVICES = ['Painter', 'Electrician', 'Plumber'];
 
@@ -18,11 +20,13 @@ export function ProviderRegisterScreen({ onComplete, onViewJobs, onGoHome, onBac
   // Section 2: Experience (Dropdown)
   const [experience, setExperience] = useState('');
 
-  // Section 3: Location (Auto GPS + Change button)
-  const autoLocation = currentUser?.currentLocation?.address || currentGps?.address || 'Bengaluru, Karnataka';
-  const [locationText, setLocationText] = useState(autoLocation);
-  const [isEditingLocation, setIsEditingLocation] = useState(false);
-  const [isManualLocation, setIsManualLocation] = useState(false);
+  // Section 3: Exact Service Location (GPS or Map Pin ONLY)
+  const initialLoc = hasValidCoords(currentUser?.currentLocation)
+    ? currentUser.currentLocation
+    : hasValidCoords(currentGps)
+    ? currentGps
+    : null;
+  const [locationData, setLocationData] = useState(initialLoc);
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -51,6 +55,10 @@ export function ProviderRegisterScreen({ onComplete, onViewJobs, onGoHome, onBac
       setErrorMsg('Please select your experience');
       return;
     }
+    if (!hasValidCoords(locationData)) {
+      setErrorMsg('Please select exact location from Maps');
+      return;
+    }
 
     try {
       setLoading(true);
@@ -72,9 +80,15 @@ export function ProviderRegisterScreen({ onComplete, onViewJobs, onGoHome, onBac
         skills: [serviceType],
         experience,
         experienceYears: experience === 'Fresher' ? 0 : parseInt(experience, 10) || 1,
-        location: locationText.trim() || autoLocation,
-        locationText: locationText.trim() || autoLocation,
-        isManualLocation,
+        location: locationData.address || locationData.fullAddress,
+        locationText: locationData.fullAddress || locationData.address,
+        latitude: locationData.latitude,
+        longitude: locationData.longitude,
+        area: locationData.area || '',
+        city: locationData.city || 'Bengaluru',
+        pincode: locationData.pincode || '',
+        locationDetails: locationData,
+        isManualLocation: false,
         minVisitingCharge: 250,
         serviceCoverageRadiusKm: 20,
         availabilityStatus: 'AVAILABLE',
@@ -235,40 +249,17 @@ export function ProviderRegisterScreen({ onComplete, onViewJobs, onGoHome, onBac
             </select>
           </div>
 
-          {/* ================= 3. Location (Auto GPS + Change button) ================= */}
-          <div>
-            <label className="text-xs font-bold text-slate-800 block mb-1.5">
-              3. Service Location
-            </label>
-            <div className="p-3 rounded-2xl border-2 border-slate-200 bg-slate-50 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5 truncate">
-                  <MapPin size={14} className="text-red-500 shrink-0" />
-                  <span className="truncate">Location: {locationText}</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setIsEditingLocation(!isEditingLocation)}
-                  className="px-3 py-1 bg-white hover:bg-slate-100 text-blue-700 border border-blue-200 rounded-lg text-xs font-extrabold shrink-0"
-                >
-                  {isEditingLocation ? 'Done' : 'Change'}
-                </button>
-              </div>
-
-              {isEditingLocation && (
-                <input
-                  type="text"
-                  value={locationText}
-                  onChange={(e) => {
-                    setLocationText(e.target.value);
-                    setIsManualLocation(true);
-                  }}
-                  placeholder="Type area: Hessarghatta, Doddaballapura, Chikkaballapura, Rajanukunte, Yelahanka..."
-                  className="w-full px-3 py-2 border-2 border-blue-300 focus:border-blue-600 rounded-xl text-xs font-semibold bg-white text-slate-900 outline-none"
-                />
-              )}
-            </div>
-          </div>
+          {/* ================= 3. Exact Service Location (GPS / Map Pin Only) ================= */}
+          <ExactLocationPicker
+            value={locationData}
+            onChange={(loc) => {
+              setLocationData(loc);
+              setErrorMsg('');
+            }}
+            label="3. Service Location *"
+            helperText="Required: Choose Use My Current Location or Set from Maps."
+            mapTitle="Set Your Service Location"
+          />
         </div>
 
         {/* Error Message */}

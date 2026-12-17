@@ -3,8 +3,15 @@ import { HardHat, MapPin, Clock, DollarSign, Users, CheckCircle2, ShieldCheck, K
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { api } from '../../services/api';
+import { subscribeWorkerApplications, getWorkerProfile } from '../../services/firestoreService';
 import { MeetingOtpModal } from '../../components/MeetingOtpModal';
+import { ClickableMapLocation } from '../../components/ClickableMapLocation';
 import { formatTime12h } from '../../utils/timeFormat';
+import {
+  normalizeAvailability,
+  doesJobMatchWorkerAvailability,
+  isJobWeekend
+} from '../../utils/availabilityUtils';
 
 export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpenChat }) {
   const { currentUser, roleProfiles } = useAuth();
@@ -12,7 +19,13 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
   const isKn = currentLang === 'kn';
   const [nearbyJobs, setNearbyJobs] = useState([]);
   const [myJobsData, setMyJobsData] = useState(null);
+  const [paidApps, setPaidApps] = useState([]);
+  const [showEarningsList, setShowEarningsList] = useState(false);
   const [availability, setAvailability] = useState('AVAILABLE');
+  const [workerScheduleAvailability, setWorkerScheduleAvailability] = useState(() =>
+    normalizeAvailability(roleProfiles?.worker?.availability || currentUser?.availability || 'IMMEDIATE')
+  );
+  const [availabilityOverride, setAvailabilityOverride] = useState(false);
   const [loading, setLoading] = useState(true);
   const [applyingJobId, setApplyingJobId] = useState(null);
   const [otpModalData, setOtpModalData] = useState(null);
@@ -49,6 +62,22 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
 
   useEffect(() => {
     loadWorkerDashboard();
+    const wid = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
+    if (!wid) return;
+    getWorkerProfile(wid)
+      .then((wp) => {
+        if (wp?.availability) {
+          setWorkerScheduleAvailability(normalizeAvailability(wp.availability));
+        }
+      })
+      .catch(() => {});
+    const unsub = subscribeWorkerApplications(wid, (apps) => {
+      const confirmed = (apps || []).filter(
+        (a) => String(a.paymentStatus || '').toLowerCase() === 'payment_confirmed'
+      );
+      setPaidApps(confirmed);
+    });
+    return () => unsub();
   }, [currentUser]);
 
   const loadWorkerDashboard = async () => {
@@ -159,10 +188,12 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
           <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-2.5 text-xs">
             <div>
               <span className="text-[10px] font-black uppercase text-slate-400 block">Area &amp; Full Address</span>
-              <p className="font-bold text-slate-800 flex items-start gap-1.5 mt-0.5">
-                <MapPin size={14} className="text-red-500 shrink-0 mt-0.5" />
-                <span>{selectedJob.workplaceAddress || 'Bengaluru'}</span>
-              </p>
+              <div className="font-bold text-slate-800 mt-0.5">
+                <ClickableMapLocation
+                  location={selectedJob.workplaceAddress || selectedJob.location || ''}
+                  fallback="Bengaluru"
+                />
+              </div>
             </div>
             <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100">
               <div>
@@ -348,48 +379,105 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
         </div>
       </div>
 
-      {/* Earnings Overview */}
-      <div className="bg-gradient-to-r from-emerald-700 to-green-800 rounded-2xl p-4 text-white shadow-md flex items-center justify-between">
-        <div>
-          <span className="text-xs text-emerald-200 font-medium">{isKn ? 'ಒಟ್ಟು ನಗದು ಗಳಿಕೆ (Total Earnings)' : 'Total Earnings'}</span>
-          <div className="text-2xl font-black tracking-tight mt-0.5">
-            ₹{myJobsData?.totalEarnings || 2450}
+      {/* My Earnings Overview */}
+      {(() => {
+        const totalPaid = paidApps.reduce((sum, a) => sum + Number(a.paymentAmount || a.dailyWage || a.salary || 0), 0);
+        return (
+          <div className="bg-gradient-to-r from-emerald-700 to-green-800 rounded-2xl p-4 text-white shadow-md space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-xs text-emerald-200 font-medium">
+                  {isKn ? 'ನನ್ನ ಗಳಿಕೆ (My Earnings)' : 'My Earnings'}
+                </span>
+                <div className="text-2xl font-black tracking-tight mt-0.5">
+                  ₹{totalPaid.toLocaleString('en-IN')}
+                </div>
+                <span className="text-[11px] text-emerald-100 font-bold block mt-0.5">
+                  This Month: ₹{totalPaid.toLocaleString('en-IN')} - {paidApps.length} {paidApps.length === 1 ? 'job' : 'jobs'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEarningsList((prev) => !prev)}
+                className="px-3 py-2 bg-white/20 hover:bg-white/30 rounded-xl text-xs font-bold transition-all"
+              >
+                {showEarningsList ? 'Hide' : (isKn ? 'ಇತಿಹಾಸ (History)' : 'My Earnings')}
+              </button>
+            </div>
+
+            {showEarningsList && (
+              <div className="bg-white text-slate-900 rounded-xl p-3 space-y-2 max-h-60 overflow-y-auto">
+                {paidApps.length === 0 ? (
+                  <p className="text-xs text-slate-500 text-center py-2">
+                    No confirmed payments yet.
+                  </p>
+                ) : (
+                  paidApps.map((a) => (
+                    <div
+                      key={a.applicationId || a.id}
+                      className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-black text-slate-900 truncate">{a.jobTitle || 'Job'}</span>
+                        <span className="font-black text-emerald-700 shrink-0">₹{a.paymentAmount || 0}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-600">
+                        <span>{a.paidByEmployerName || 'Employer'} • {a.paymentMethod || 'Cash'}</span>
+                        <span className="text-emerald-700 font-bold">✓ Confirmed</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        {a.paymentConfirmedAt ? new Date(a.paymentConfirmedAt).toLocaleDateString() : (a.workDate || 'Today')}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
-          <span className="text-[10px] text-emerald-300 block mt-0.5">
-            {myJobsData?.completed?.length || 3} {isKn ? 'ಪೂರ್ಣಗೊಂಡ ಕೆಲಸಗಳಿಂದ ಜಮೆ' : 'completed jobs credited'}
-          </span>
-        </div>
-        <button
-          onClick={onNavigateToActivity}
-          className="px-3 py-2 bg-white/20 hover:bg-white/30 rounded-xl text-xs font-bold transition-all"
-        >
-          {isKn ? 'ಇತಿಹಾಸ (History)' : 'History'}
-        </button>
-      </div>
+        );
+      })()}
 
       {/* Nearby Jobs Section (20 km GPS matching) */}
+      {(() => {
+        const visibleNearbyJobs = !availabilityOverride
+          ? nearbyJobs.filter((j) => doesJobMatchWorkerAvailability(j, workerScheduleAvailability))
+          : nearbyJobs;
+        return (
       <div>
         <div className="flex items-center justify-between mb-2.5">
           <h3 className="font-black text-sm text-slate-900 flex items-center gap-1.5">
             <span>{isKn ? 'ಹತ್ತಿರದ ಕೆಲಸಗಳು (20 ಕಿ.ಮೀ ವ್ಯಾಪ್ತಿ)' : 'Nearby Jobs (Within 20 km)'}</span>
           </h3>
           <span className="text-xs font-bold text-emerald-700">
-            {nearbyJobs.length} {isKn ? 'ಲಭ್ಯ' : 'Available'}
+            {visibleNearbyJobs.length} {isKn ? 'ಲಭ್ಯ' : 'Available'}
           </span>
         </div>
+
+        {workerScheduleAvailability === 'WEEKENDS_ONLY' && !availabilityOverride && (
+          <div className="mb-2.5 flex items-center justify-between gap-2 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl text-[11px] font-bold text-indigo-900">
+            <span className="truncate">Showing Weekend Jobs Only (Sat-Sun) - Change in Profile</span>
+            <button
+              type="button"
+              onClick={() => setAvailabilityOverride(true)}
+              className="text-red-600 font-black underline shrink-0"
+            >
+              Clear
+            </button>
+          </div>
+        )}
 
         {loading ? (
           <div className="py-8 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
             <RefreshCw className="animate-spin text-emerald-600" size={24} />
             <span>{isKn ? 'ಹತ್ತಿರದ ಕೆಲಸಗಳನ್ನು ಹುಡುಕಲಾಗುತ್ತಿದೆ...' : 'Finding nearby jobs...'}</span>
           </div>
-        ) : nearbyJobs.length === 0 ? (
+        ) : visibleNearbyJobs.length === 0 ? (
           <div className="p-6 text-center bg-white rounded-2xl border border-slate-200 text-xs text-slate-500">
             {isKn ? '20 ಕಿ.ಮೀ ವ್ಯಾಪ್ತಿಯಲ್ಲಿ ಸದ್ಯಕ್ಕೆ ಯಾವುದೇ ಹೊಸ ಕೆಲಸಗಳಿಲ್ಲ.' : 'No new jobs within 20 km right now.'}
           </div>
         ) : (
           <div className="space-y-2.5">
-            {nearbyJobs.map((job) => (
+            {visibleNearbyJobs.map((job) => (
               <button
                 key={job.id}
                 type="button"
@@ -400,19 +488,29 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
                   <h4 className="font-black text-sm text-slate-900 leading-snug">
                     {job.title}
                   </h4>
-                  <span className="shrink-0 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
-                    Actively Hiring
-                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {isJobWeekend(job) && (
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black">
+                        Weekend
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
+                      Actively Hiring
+                    </span>
+                  </div>
                 </div>
 
                 <p className="text-xs font-bold text-slate-600 truncate">
                   {job.employerName}
                 </p>
 
-                <div className="flex items-center justify-between text-xs text-slate-700 pt-0.5">
-                  <span className="font-semibold truncate">
-                    📍 {job.workplaceAddress || 'Bengaluru'}
-                  </span>
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-700 pt-0.5">
+                  <ClickableMapLocation
+                    location={job.workplaceAddress || job.location || ''}
+                    fallback="Bengaluru"
+                    truncate
+                    className="font-semibold"
+                  />
                   <span className="font-black text-emerald-700 shrink-0">
                     💰 ₹{job.wagePerWorker}/day
                   </span>
@@ -433,6 +531,8 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
           </div>
         )}
       </div>
+        );
+      })()}
 
       {/* Meeting OTP Modal */}
       {otpModalData && (

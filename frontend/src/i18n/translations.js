@@ -70,8 +70,7 @@ export const translations = {
         EMPLOYER: 'ಮಾಲೀಕ',
         CUSTOMER: 'ಗ್ರಾಹಕ',
         SERVICE_PROVIDER: 'ಸೇವಾ ಪೂರೈಕೆದಾರ',
-        ADMIN: 'ಅಡ್ಮಿನ್',
-        GUEST: 'ಅತಿಥಿ'
+        ADMIN: 'ಅಡ್ಮಿನ್'
       }
     },
 
@@ -450,8 +449,7 @@ export const translations = {
         EMPLOYER: 'Employer',
         CUSTOMER: 'Customer',
         SERVICE_PROVIDER: 'Service Provider',
-        ADMIN: 'Admin',
-        GUEST: 'Guest'
+        ADMIN: 'Admin'
       }
     },
 
@@ -820,8 +818,7 @@ export const translations = {
         EMPLOYER: 'యజమాని',
         CUSTOMER: 'కస్టమర్',
         SERVICE_PROVIDER: 'సేవా ప్రదాత',
-        ADMIN: 'అడ్మిన్',
-        GUEST: 'అతిథి'
+        ADMIN: 'అడ్మిన్'
       }
     },
 
@@ -1190,8 +1187,7 @@ export const translations = {
         EMPLOYER: 'नियोक्ता',
         CUSTOMER: 'ग्राहक',
         SERVICE_PROVIDER: 'सेवा प्रदाता',
-        ADMIN: 'एडमिन',
-        GUEST: 'अतिथि'
+        ADMIN: 'एडमिन'
       }
     },
 
@@ -1560,8 +1556,7 @@ export const translations = {
         EMPLOYER: 'முதலாளி',
         CUSTOMER: 'வாடிக்கையாளர்',
         SERVICE_PROVIDER: 'சேவை வழங்குநர்',
-        ADMIN: 'நிர்வாகம்',
-        GUEST: 'விருந்தினர்'
+        ADMIN: 'நிர்வாகம்'
       }
     },
 

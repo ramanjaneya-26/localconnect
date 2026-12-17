@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Building2,
   FileText,
@@ -13,51 +13,96 @@ import {
   RefreshCw,
   AlertCircle,
   CheckCircle2,
+  Lock,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { api } from '../../services/api';
 import { saveDocumentToFirestore } from '../../firebase';
-import { createJobPost } from '../../services/firestoreService';
+import { createJobPost, updateJobPost, hasAcceptedWorkerForJob } from '../../services/firestoreService';
 import { TimePicker12h } from '../../components/TimePicker12h';
 import { formatTimeRange12h } from '../../utils/timeFormat';
+import { ExactLocationPicker } from '../../components/ExactLocationPicker';
+import { hasValidCoords } from '../../utils/locationUtils';
+import {
+  WORK_SCHEDULE_OPTIONS,
+  isWeekendDate,
+  getDayName,
+  getNextWeekendDates
+} from '../../utils/availabilityUtils';
 
-export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
+function parseTimingsPair(timingsStr) {
+  const parts = String(timingsStr || '').split(/\s*(?:-|to)\s*/i).map((s) => s.trim()).filter(Boolean);
+  return { start: parts[0] || '', end: parts[1] || '' };
+}
+
+export function PartFullTimeEmployerForm({ editingJob = null, onComplete, onDone, onBack }) {
   const { currentUser, currentGps, registerRole } = useAuth();
   const { t } = useLanguage();
+  const isEditMode = Boolean(editingJob);
+  const parsedTimings = parseTimingsPair(editingJob?.timings || editingJob?.workingHours || editingJob?.startTime);
 
   // 1. Org name - text
-  const [orgName, setOrgName] = useState('');
+  const [orgName, setOrgName] = useState(
+    editingJob?.organisationName || (editingJob?.title ? String(editingJob.title).split(' - ')[0] : '') || ''
+  );
 
   // 2. Job description - textarea
-  const [jobDescription, setJobDescription] = useState('');
+  const [jobDescription, setJobDescription] = useState(editingJob?.description || '');
 
-  // 3. Location - text, pre-filled
-  const defaultLocation =
-    currentUser?.currentLocation?.address ||
-    currentGps?.address ||
-    'Indiranagar 100ft Road, Bengaluru';
-  const [location, setLocation] = useState(defaultLocation);
+  // 3. Exact Job Location (GPS or Map Pin ONLY - No Manual Typing)
+  const initialLocationData = hasValidCoords(editingJob)
+    ? {
+        latitude: Number(editingJob.latitude ?? editingJob.lat),
+        longitude: Number(editingJob.longitude ?? editingJob.lng),
+        fullAddress: editingJob.workplaceAddress || editingJob.fullAddress || editingJob.location || '',
+        address: editingJob.location || editingJob.workplaceAddress || '',
+        area: editingJob.area || '',
+        city: editingJob.city || 'Bengaluru',
+        pincode: editingJob.pincode || ''
+      }
+    : hasValidCoords(currentUser?.currentLocation)
+    ? currentUser.currentLocation
+    : hasValidCoords(currentGps)
+    ? currentGps
+    : null;
+  const [locationData, setLocationData] = useState(initialLocationData);
+  const location = locationData?.fullAddress || locationData?.address || '';
 
   // 4. Education req - dropdown: Below 10th, 10th Pass, 12th Pass, Diploma, Graduate, Post Graduate
-  const [educationReq, setEducationReq] = useState('');
+  const [educationReq, setEducationReq] = useState(editingJob?.requiredEducation || '');
 
   // 5. Experience req - dropdown: Fresher, 1 Year, 2 Years, 3+ Years, 5+ Years
-  const [experienceReq, setExperienceReq] = useState('');
+  const [experienceReq, setExperienceReq] = useState(editingJob?.requiredExperience || '');
 
   // 6. Employment type - radio Part time OR Full time
-  const [employmentType, setEmploymentType] = useState('');
+  const [employmentType, setEmploymentType] = useState(
+    editingJob?.type === 'parttime' ? 'Part time' : editingJob?.type === 'fulltime' ? 'Full time' : ''
+  );
+
+  // 6b. Work Days / Schedule & Optional Date (auto-detects Weekend)
+  const [workSchedule, setWorkSchedule] = useState(editingJob?.workSchedule || 'FULL_WEEK');
+  const [workDate, setWorkDate] = useState(editingJob?.date || editingJob?.workDate || '');
+  const autoDetectedWeekend =
+    workSchedule === 'WEEKENDS_ONLY' || workSchedule === 'FULL_WEEK'
+      ? true
+      : workSchedule === 'WEEKDAYS_ONLY'
+      ? false
+      : isWeekendDate(workDate) === true;
 
   // 7. Salary - radio Weekly OR Monthly + Amount input
-  const [salaryType, setSalaryType] = useState(''); // 'Weekly' or 'Monthly'
-  const [salaryAmount, setSalaryAmount] = useState('');
+  const [salaryType, setSalaryType] = useState(editingJob?.salaryType || ''); // 'Weekly' or 'Monthly'
+  const [salaryAmount, setSalaryAmount] = useState(
+    editingJob ? String(editingJob.salary || editingJob.payment || editingJob.wagePerWorker || '') : ''
+  );
 
   // 8. Timings - Start + End
-  const [startTime, setStartTime] = useState('');
-  const [endTime, setEndTime] = useState('');
+  const [startTime, setStartTime] = useState(editingJob?.startTime && !String(editingJob.startTime).includes('-') ? editingJob.startTime : parsedTimings.start);
+  const [endTime, setEndTime] = useState(editingJob?.endTime || parsedTimings.end);
 
   // 9. Contact - pre-filled from profile, editable
   const defaultContact =
+    editingJob?.employerPhone ||
     currentUser?.mobileNumber ||
     currentUser?.phone ||
     '9845012345';
@@ -65,15 +110,33 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [isEditLocked, setIsEditLocked] = useState(false);
   const [showSummary, setShowSummary] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
   const [savedJob, setSavedJob] = useState(null);
+
+  useEffect(() => {
+    if (!editingJob) return;
+    const jid = editingJob.postId || editingJob.id;
+    hasAcceptedWorkerForJob(jid, editingJob)
+      .then((locked) => {
+        if (locked) {
+          setIsEditLocked(true);
+          setErrorMsg('Cannot edit - You have already accepted a worker for this job. Salary and details are locked to protect the worker.');
+        }
+      })
+      .catch(() => {});
+  }, [editingJob]);
 
   const handleBack = onBack || onDone || onComplete;
 
   // STEP 1: Validate form and show SUMMARY PREVIEW FIRST (Do NOT save yet)
   const handleSubmit = (e) => {
     e.preventDefault();
+    if (isEditLocked) {
+      setErrorMsg('Cannot edit - You have already accepted a worker for this job. Salary and details are locked to protect the worker.');
+      return;
+    }
 
     // Validation: ALL 9 required
     if (!orgName.trim()) {
@@ -84,8 +147,8 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
       setErrorMsg('2. Job description is required.');
       return;
     }
-    if (!location.trim()) {
-      setErrorMsg('3. Location is required.');
+    if (!hasValidCoords(locationData)) {
+      setErrorMsg('Please select exact location from Maps');
       return;
     }
     if (!educationReq) {
@@ -135,8 +198,13 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
         title: `${orgName.trim()} - ${employmentType}`,
         jobDescription: jobDescription.trim(),
         description: jobDescription.trim(),
-        location: location.trim(),
-        workplaceAddress: location.trim(),
+        location: locationData.address || locationData.fullAddress,
+        workplaceAddress: locationData.fullAddress || locationData.address,
+        latitude: locationData.latitude,
+        longitude: locationData.longitude,
+        area: locationData.area || '',
+        city: locationData.city || 'Bengaluru',
+        pincode: locationData.pincode || '',
         educationReq,
         educationalRequirements: educationReq,
         experienceReq,
@@ -163,9 +231,44 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
         createdAt: new Date().toISOString(),
       };
 
-      // 1. Save to Firestore collection "JobPosts" (and legacy "jobs")
+      // 1. Save or Update in Firestore collection "JobPosts"
       const employerUid = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
       const normalizedType = employmentType === 'Part time' ? 'parttime' : 'fulltime';
+      if (isEditMode) {
+        const jid = editingJob.postId || editingJob.id;
+        await updateJobPost(jid, {
+          employerPhone: contact.trim(),
+          type: normalizedType,
+          title: `${orgName.trim()} - ${employmentType}`,
+          organisationName: orgName.trim(),
+          description: jobDescription.trim(),
+          location: locationData.address || locationData.fullAddress,
+          workplaceAddress: locationData.fullAddress || locationData.address,
+          latitude: locationData.latitude,
+          longitude: locationData.longitude,
+          area: locationData.area || '',
+          city: locationData.city || 'Bengaluru',
+          pincode: locationData.pincode || '',
+          requiredEducation: educationReq,
+          requiredExperience: experienceReq,
+          salary: parseFloat(salaryAmount),
+          payment: parseFloat(salaryAmount),
+          salaryType,
+          workingHours: `${startTime} - ${endTime}`,
+          timings: `${startTime} - ${endTime}`,
+          workSchedule,
+          isWeekend: autoDetectedWeekend,
+          ...(workDate ? { date: workDate } : {})
+        });
+        if (typeof window !== 'undefined') {
+          sessionStorage.setItem('employer_toast', 'Job updated successfully');
+        }
+        setShowSummary(false);
+        if (onDone) onDone();
+        else if (onComplete) onComplete();
+        return;
+      }
+
       await createJobPost({
         employerId: employerUid,
         employerName: currentUser?.fullName || orgName.trim(),
@@ -174,7 +277,13 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
         title: `${orgName.trim()} - ${employmentType}`,
         organisationName: orgName.trim(),
         description: jobDescription.trim(),
-        location: location.trim(),
+        location: locationData.address || locationData.fullAddress,
+        workplaceAddress: locationData.fullAddress || locationData.address,
+        latitude: locationData.latitude,
+        longitude: locationData.longitude,
+        area: locationData.area || '',
+        city: locationData.city || 'Bengaluru',
+        pincode: locationData.pincode || '',
         requiredEducation: educationReq,
         requiredExperience: experienceReq,
         requiredSkills: '',
@@ -182,6 +291,9 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
         salaryType,
         workingHours: `${startTime} - ${endTime}`,
         timings: `${startTime} - ${endTime}`,
+        workSchedule,
+        isWeekend: autoDetectedWeekend,
+        ...(workDate ? { date: workDate } : {}),
         workersRequired: 1
       });
       await saveDocumentToFirestore('jobs', jobRecord.id, { ...jobRecord, jobType: 'part_full_time', employerId: employerUid });
@@ -193,15 +305,18 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
           workCategory: 'Full-time / Part-time',
           title: `${orgName.trim()} - ${employmentType}`,
           description: jobDescription.trim(),
-          workplaceAddress: location.trim(),
-          latitude: currentGps?.latitude || 12.9784,
-          longitude: currentGps?.longitude || 77.6408,
+          workplaceAddress: locationData.fullAddress || locationData.address,
+          latitude: locationData.latitude,
+          longitude: locationData.longitude,
           requiredWorkers: 1,
           wagePerWorker: parseFloat(salaryAmount),
           salaryType,
           employmentType,
           educationReq,
           experienceReq,
+          workSchedule,
+          isWeekend: autoDetectedWeekend,
+          ...(workDate ? { date: workDate, workDate } : {}),
           startTime,
           endTime,
           contact: contact.trim(),
@@ -217,7 +332,7 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
         await registerRole('EMPLOYER', {
           businessName: orgName.trim(),
           businessType: `${employmentType} Employer`,
-          businessLocation: location.trim(),
+          businessLocation: locationData.fullAddress || locationData.address,
           businessDescription: jobDescription.trim(),
           contactPerson: currentUser?.fullName || contact.trim(),
           jobDetails: jobRecord,
@@ -420,7 +535,7 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
               <RefreshCw size={20} className="animate-spin" />
             ) : (
               <>
-                <span>{t('forms.confirmAndPost') || 'Confirm & Post'}</span>
+                <span>{isEditMode ? 'Update Job' : (t('forms.confirmAndPost') || 'Confirm & Post')}</span>
                 <ArrowRight size={18} />
               </>
             )}
@@ -459,12 +574,19 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
           Part / Full Time Employer
         </span>
         <h2 className="text-2xl font-black text-slate-900 mt-2">
-          Post Part / Full Time Job
+          {isEditMode ? 'Edit Part / Full Time Job' : 'Post Part / Full Time Job'}
         </h2>
         <p className="text-xs text-slate-500 mt-1">
-          Fill in the 9 fields to recruit part-time or full-time employees
+          {isEditMode ? 'Update job details before accepting any worker' : 'Fill in the 9 fields to recruit part-time or full-time employees'}
         </p>
       </div>
+
+      {isEditLocked && (
+        <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 rounded-xl text-xs font-bold flex items-center gap-2">
+          <Lock size={16} className="shrink-0" />
+          <span>Cannot edit - You have already accepted a worker for this job. Salary and details are locked to protect the worker.</span>
+        </div>
+      )}
 
       <form onSubmit={handleSubmit} className="space-y-4 flex-1 flex flex-col justify-between">
         <div className="space-y-4">
@@ -511,28 +633,17 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
             </div>
           </div>
 
-          {/* ================= 3. Location - text, pre-filled ================= */}
-          <div>
-            <label className="text-xs font-bold text-slate-800 block mb-1">
-              3. Location *
-            </label>
-            <div className="relative">
-              <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center text-slate-400 pointer-events-none">
-                <MapPin size={16} />
-              </span>
-              <input
-                type="text"
-                value={location}
-                onChange={(e) => {
-                  setLocation(e.target.value);
-                  setErrorMsg('');
-                }}
-                placeholder="Job location / address"
-                className="w-full pl-10 pr-3.5 py-3 border-2 border-slate-200 rounded-xl focus:border-blue-600 focus:outline-none text-xs font-semibold bg-white text-slate-900"
-                required
-              />
-            </div>
-          </div>
+          {/* ================= 3. Exact Job Location (GPS / Map Pin Only) ================= */}
+          <ExactLocationPicker
+            value={locationData}
+            onChange={(loc) => {
+              setLocationData(loc);
+              setErrorMsg('');
+            }}
+            label="3. Job Location *"
+            helperText="Required: Choose Use My Current Location or Set from Maps."
+            mapTitle="Set Exact Job Location"
+          />
 
           {/* ================= 4. Education req - dropdown ================= */}
           <div>
@@ -620,6 +731,76 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
                 );
               })}
             </div>
+          </div>
+
+          {/* ================= 6b. Work Days / Schedule (Auto-detects Weekend) ================= */}
+          <div className="space-y-2">
+            <label className="text-xs font-bold text-slate-800 block">
+              Work Days / Schedule *
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {WORK_SCHEDULE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => {
+                    setWorkSchedule(opt.value);
+                    if (opt.value === 'WEEKENDS_ONLY' && !isWeekendDate(workDate)) {
+                      const nextW = getNextWeekendDates(1);
+                      if (nextW[0]) setWorkDate(nextW[0].date);
+                    }
+                    setErrorMsg('');
+                  }}
+                  className={`py-2 px-2.5 rounded-xl border-2 text-[11px] font-black text-left transition-all ${
+                    workSchedule === opt.value
+                      ? 'border-blue-600 bg-blue-50 text-blue-900'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {workSchedule === 'WEEKENDS_ONLY' && (
+              <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-2.5 space-y-1.5">
+                <span className="text-[11px] font-black text-indigo-900 block">
+                  Suggested Weekend Dates (Sat / Sun):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {getNextWeekendDates(4).map((w) => (
+                    <button
+                      key={w.date}
+                      type="button"
+                      onClick={() => setWorkDate(w.date)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                        workDate === w.date
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                      }`}
+                    >
+                      {w.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(workSchedule === 'SPECIFIC_DATE' || workSchedule === 'WEEKENDS_ONLY') && (
+              <div>
+                <input
+                  type="date"
+                  value={workDate}
+                  onChange={(e) => setWorkDate(e.target.value)}
+                  className="w-full px-3 py-2.5 border-2 border-slate-200 rounded-xl focus:border-blue-600 focus:outline-none text-xs font-semibold bg-white text-slate-900"
+                />
+                {workDate && (
+                  <p className={`text-[11px] font-bold mt-1 ${isWeekendDate(workDate) ? 'text-indigo-700' : 'text-slate-600'}`}>
+                    Auto-detected: {getDayName(workDate)} ({isWeekendDate(workDate) ? 'Weekend (Sat-Sun)' : 'Weekday (Mon-Fri)'})
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* ================= 7. Salary - radio Weekly OR Monthly + Amount input ================= */}
@@ -744,14 +925,14 @@ export function PartFullTimeEmployerForm({ onComplete, onDone, onBack }) {
         <div className="pt-4">
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || isEditLocked}
             className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white font-extrabold rounded-2xl text-sm shadow-xl shadow-blue-600/20 flex items-center justify-center gap-2 transition-all active:scale-95 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed"
           >
             {loading ? (
               <RefreshCw size={20} className="animate-spin" />
             ) : (
               <>
-                <span>Post Job</span>
+                <span>{isEditMode ? 'Update Job' : 'Post Job'}</span>
                 <ArrowRight size={18} />
               </>
             )}

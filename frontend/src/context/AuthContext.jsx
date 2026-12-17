@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { getLocalDemoUsers, upsertLocalDemoUser } from '../services/api';
 import {
   auth,
@@ -76,26 +76,67 @@ export function AuthProvider({ children }) {
 
   const loadDemoUsers = () => {
     const users = getLocalDemoUsers();
-    setDemoUsers(users);
+    const cleaned = users.filter((u) => {
+      const role = String(u?.activeRole || u?.role || '').toUpperCase();
+      return !u?.isGuest && role !== 'GUEST' && role !== 'USER';
+    });
+    if (cleaned.length !== users.length) {
+      try {
+        localStorage.setItem('localconnect_demo_users', JSON.stringify(cleaned));
+      } catch {}
+    }
+    setDemoUsers(cleaned);
   };
+
+  const VALID_ROLES = new Set(['WORKER', 'EMPLOYER', 'CUSTOMER', 'SERVICE_PROVIDER', 'ADMIN']);
 
   const loadUser = async (userIdToLoad = null) => {
     try {
       setLoading(true);
-      const savedUserId = userIdToLoad || localStorage.getItem('localconnect_userid') || 'usr_manjunath';
+      const savedUserId = userIdToLoad || localStorage.getItem('localconnect_userid');
+      if (!savedUserId) {
+        setCurrentUser(null);
+        setActiveRole(null);
+        return;
+      }
       const localUsers = getLocalDemoUsers();
       const localUser = localUsers.find((u) => u.id === savedUserId || u.firebaseUid === savedUserId) || null;
       const firestoreUser = await getUserProfileFromFirestore(savedUserId);
       const baseUser = firestoreUser
         ? { ...(localUser || {}), ...firestoreUser, id: firestoreUser.id || localUser?.id || savedUserId }
-        : localUser || localUsers[0] || null;
+        : localUser || null;
+
+      if (!baseUser) {
+        localStorage.removeItem('localconnect_userid');
+        setCurrentUser(null);
+        setActiveRole(null);
+        return;
+      }
+
+      const rawRole = String(baseUser.activeRole || baseUser.role || '').toUpperCase();
+      const hasPhone = Boolean(baseUser.mobileNumber || baseUser.phone);
+      // Force-invalidate legacy guest / anonymous / phone-less accounts
+      if (baseUser.isGuest || rawRole === 'GUEST' || rawRole === 'USER' || !hasPhone) {
+        localStorage.removeItem('localconnect_userid');
+        localStorage.removeItem('localconnect_firebase_uid');
+        localStorage.removeItem('localconnect_workerType');
+        signOut(auth).catch(() => {});
+        setCurrentUser(null);
+        setActiveRole(null);
+        return;
+      }
 
       if (baseUser) {
-        const resolvedRoles = Array.isArray(baseUser.roles)
+        const resolvedRoles = (Array.isArray(baseUser.roles)
           ? baseUser.roles
           : baseUser.role
           ? [baseUser.role]
-          : [];
+          : []
+        ).filter((r) => VALID_ROLES.has(String(r || '').toUpperCase()));
+        const candidateActive = baseUser.activeRole || baseUser.role || resolvedRoles[0] || null;
+        const resolvedActiveRole = VALID_ROLES.has(String(candidateActive || '').toUpperCase())
+          ? String(candidateActive).toUpperCase()
+          : null;
         const resolvedType = resolveWorkerType(baseUser, null, firestoreUser);
         const statsDoc = await getWorkerStats(baseUser.id || savedUserId).catch(() => null);
         const unifiedCompleted = Math.max(
@@ -115,11 +156,11 @@ export function AuthProvider({ children }) {
           completedCount: unifiedCompleted,
           isNewUser: unifiedCompleted < 15,
           roles: resolvedRoles,
-          activeRole: baseUser.activeRole || baseUser.role || resolvedRoles[0] || null,
+          activeRole: resolvedActiveRole,
           ...(resolvedType ? { workerType: resolvedType } : {})
         };
         setCurrentUser(mergedUser);
-        setActiveRole(mergedUser.activeRole);
+        setActiveRole(resolvedActiveRole);
         if (resolvedType) {
           setWorkerType(resolvedType);
           localStorage.setItem('localconnect_workerType', resolvedType);
@@ -427,7 +468,9 @@ export function AuthProvider({ children }) {
 
   const logout = () => {
     localStorage.removeItem('localconnect_userid');
+    localStorage.removeItem('localconnect_firebase_uid');
     localStorage.removeItem('localconnect_workerType');
+    signOut(auth).catch(() => {});
     setCurrentUser(null);
     setActiveRole(null);
     setWorkerType(null);

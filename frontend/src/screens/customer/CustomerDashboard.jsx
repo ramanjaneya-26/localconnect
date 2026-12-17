@@ -13,6 +13,8 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { mapServiceToProfession, calculateDistanceKm } from '../../utils/providerDisplay';
 import { NewUserBadge } from '../../components/NewUserBadge';
+import { ExactLocationPicker } from '../../components/ExactLocationPicker';
+import { hasValidCoords } from '../../utils/locationUtils';
 import {
   subscribeServiceProviders,
   subscribeCustomerBookings,
@@ -47,7 +49,13 @@ export function CustomerDashboard() {
   const [bookingDate, setBookingDate] = useState(today);
   const [bookingSlot, setBookingSlot] = useState('');
   const [bookingNotes, setBookingNotes] = useState('');
-  const [bookingAddress, setBookingAddress] = useState(currentUser?.currentLocation?.address || '');
+  const [bookingLocationData, setBookingLocationData] = useState(
+    hasValidCoords(currentUser?.currentLocation)
+      ? currentUser.currentLocation
+      : hasValidCoords(currentGps)
+      ? currentGps
+      : null
+  );
   const [submitting, setSubmitting] = useState(false);
 
   const [reviewBooking, setReviewBooking] = useState(null);
@@ -77,7 +85,13 @@ export function CustomerDashboard() {
       ? provider.timeSlots
       : ['09:00 AM - 12:00 PM', '12:00 PM - 03:00 PM', '03:00 PM - 06:00 PM'];
     setBookingSlot(slots[0]);
-    setBookingAddress(currentUser?.currentLocation?.address || '');
+    setBookingLocationData(
+      hasValidCoords(currentUser?.currentLocation)
+        ? currentUser.currentLocation
+        : hasValidCoords(currentGps)
+        ? currentGps
+        : null
+    );
     setBookingNotes('');
     setSelectedProvider(provider);
   };
@@ -85,15 +99,19 @@ export function CustomerDashboard() {
   const handleConfirmBooking = async (e) => {
     e.preventDefault();
     if (!selectedProvider || !bookingDate || !bookingSlot) return;
+    if (!hasValidCoords(bookingLocationData)) {
+      setFeedback({ type: 'error', text: 'Please select exact location from Maps' });
+      return;
+    }
     try {
       setSubmitting(true);
       await createServiceBooking({
-        customerUser: currentUser,
+        customerUser: { ...currentUser, currentLocation: bookingLocationData },
         provider: selectedProvider,
         date: bookingDate,
         timeSlot: bookingSlot,
         notes: bookingNotes,
-        address: bookingAddress
+        address: bookingLocationData.fullAddress || bookingLocationData.address
       });
       setSelectedProvider(null);
       setFeedback({ type: 'success', text: 'Booking request sent to service provider!' });
@@ -124,15 +142,17 @@ export function CustomerDashboard() {
       await submitReview({
         bookingId: reviewBooking.bookingId || reviewBooking.id,
         fromUserId: customerId,
-        fromUserName: currentUser?.fullName || 'Customer',
-        toUserId: reviewBooking.providerId,
+        fromUserName: currentUser?.fullName || currentUser?.name || 'Customer',
+        toUserId: reviewBooking.providerId || reviewBooking.assignedProviderId,
+        reviewerRole: 'CUSTOMER',
+        targetRole: 'SERVICE_PROVIDER',
         rating,
         comment
       });
       setReviewBooking(null);
       setComment('');
       setRating(5);
-      setFeedback({ type: 'success', text: 'Thank you for your rating & review!' });
+      setFeedback({ type: 'success', text: 'Review submitted!' });
     } catch (err) {
       setFeedback({ type: 'error', text: err?.message || 'Failed to submit review' });
     }
@@ -377,15 +397,35 @@ export function CustomerDashboard() {
                         <XCircle size={13} /> Cancel
                       </button>
                     )}
-                    {b.status === 'Completed' && (
-                      <button
-                        type="button"
-                        onClick={() => setReviewBooking(b)}
-                        className="px-3 py-1.5 bg-amber-500 text-white rounded-xl text-xs font-black flex items-center gap-1"
-                      >
-                        <Star size={13} /> Rate & Review
-                      </button>
-                    )}
+                    {(() => {
+                      const requesterId = b.requesterId || b.customerId;
+                      const isCustomerOwner = String(customerId || '') === String(requesterId || '');
+                      const isCompleted = String(b.status || '').toUpperCase() === 'COMPLETED';
+                      const alreadyRated = Boolean(b.reviewedByCustomer || b.customerRating);
+                      if (!isCompleted || !isCustomerOwner) return null;
+                      if (alreadyRated) {
+                        return (
+                          <span className="px-3 py-1.5 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs font-bold">
+                            You rated: {'★'.repeat(Math.min(5, Math.max(1, Number(b.customerRating || 5))))}
+                          </span>
+                        );
+                      }
+                      const svcName = String(b.serviceType || b.category || '');
+                      const rateLabel = svcName.toLowerCase().includes('paint')
+                        ? 'Rate Painter'
+                        : svcName
+                        ? `Rate ${svcName}`
+                        : 'Rate Service Provider';
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setReviewBooking(b)}
+                          className="px-3 py-1.5 bg-amber-500 text-white rounded-xl text-xs font-black flex items-center gap-1"
+                        >
+                          <Star size={13} /> {rateLabel}
+                        </button>
+                      );
+                    })()}
                   </div>
                 </div>
               );
@@ -447,17 +487,13 @@ export function CustomerDashboard() {
                   ))}
                 </select>
               </div>
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">Service Address</label>
-                <input
-                  type="text"
-                  required
-                  value={bookingAddress}
-                  onChange={(e) => setBookingAddress(e.target.value)}
-                  placeholder="Enter address"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
-                />
-              </div>
+              <ExactLocationPicker
+                value={bookingLocationData}
+                onChange={setBookingLocationData}
+                label="Service Location *"
+                helperText="Pick exact service address via GPS or Maps."
+                mapTitle="Set Service Address"
+              />
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Work Details (Optional)</label>
                 <textarea
@@ -487,7 +523,9 @@ export function CustomerDashboard() {
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <form onSubmit={handleSubmitReview} className="bg-white rounded-3xl w-full max-w-sm p-5 space-y-3 shadow-2xl">
             <div className="flex items-center justify-between">
-              <h3 className="font-black text-base text-slate-900">Rate Service Provider</h3>
+              <h3 className="font-black text-base text-slate-900">
+                Rate {reviewBooking.providerName || 'Service Provider'}
+              </h3>
               <button type="button" onClick={() => setReviewBooking(null)} className="p-1.5 bg-slate-100 rounded-full">
                 <X size={16} />
               </button>
@@ -508,7 +546,7 @@ export function CustomerDashboard() {
               rows={2}
               value={comment}
               onChange={(e) => setComment(e.target.value)}
-              placeholder="Write your review..."
+              placeholder={`How was ${reviewBooking.providerName || 'Provider'}'s work?`}
               className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
             />
             <button type="submit" className="w-full py-3 bg-amber-500 text-white font-black rounded-xl text-xs">

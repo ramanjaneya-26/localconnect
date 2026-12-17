@@ -59,6 +59,7 @@ export function WorkerRegisterScreen({ onComplete, onViewJobs, onGoHome, onBack 
   const [customPartTimeSkills, setCustomPartTimeSkills] = useState([]);
   const [education, setEducation] = useState('');
   const [experience, setExperience] = useState('');
+  const [hasWhatsApp, setHasWhatsApp] = useState(true);
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -182,6 +183,7 @@ export function WorkerRegisterScreen({ onComplete, onViewJobs, onGoHome, onBack 
           expectedMinDailyWage: 800,
           availableWorkingHours: '8:00 AM - 6:00 PM',
           availabilityStatus: 'AVAILABLE',
+          hasWhatsApp,
           workPhotos: [
             'https://images.unsplash.com/photo-1541888946425-d0fbb186c5f9?w=400&fit=crop&q=80'
           ]
@@ -216,6 +218,7 @@ export function WorkerRegisterScreen({ onComplete, onViewJobs, onGoHome, onBack 
           expectedMinDailyWage: 850,
           availableWorkingHours: '8:00 AM - 6:00 PM',
           availabilityStatus: 'AVAILABLE',
+          hasWhatsApp,
           workPhotos: [
             'https://images.unsplash.com/photo-1541888946425-d0fbb186c5f9?w=400&fit=crop&q=80'
           ]
@@ -587,6 +590,42 @@ export function WorkerRegisterScreen({ onComplete, onViewJobs, onGoHome, onBack 
             </div>
           </div>
         )}
+
+        {/* WhatsApp Check (OTP Delivery Preference) */}
+        <div className="p-3.5 rounded-2xl border-2 border-slate-200 bg-slate-50 space-y-2">
+          <label className="text-xs font-black text-slate-900 block">
+            Is WhatsApp on this same number? / ಈ ನಂಬರ್‌ನಲ್ಲಿ WhatsApp ಇದೆಯೇ?
+          </label>
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setHasWhatsApp(true)}
+              className={`py-2.5 px-3 rounded-xl border-2 text-xs font-black transition-all ${
+                hasWhatsApp
+                  ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                  : 'border-slate-200 bg-white text-slate-600'
+              }`}
+            >
+              Yes (ಹೌದು)
+            </button>
+            <button
+              type="button"
+              onClick={() => setHasWhatsApp(false)}
+              className={`py-2.5 px-3 rounded-xl border-2 text-xs font-black transition-all ${
+                !hasWhatsApp
+                  ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                  : 'border-slate-200 bg-white text-slate-600'
+              }`}
+            >
+              No (ಇಲ್ಲ)
+            </button>
+          </div>
+          <p className="text-[11px] font-bold text-slate-600">
+            {hasWhatsApp
+              ? 'If Yes, you will get: WhatsApp + Call'
+              : 'If No, you will get: SMS + Call'}
+          </p>
+        </div>
 
         {/* Error Message */}
         {errorMsg && (

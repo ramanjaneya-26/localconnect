@@ -20,6 +20,8 @@ import { useLanguage } from '../context/LanguageContext';
 import { translations } from '../i18n/translations';
 import { api } from '../services/api';
 import { isValidIndianMobile } from '../firebase';
+import { ExactLocationPicker } from '../components/ExactLocationPicker';
+import { hasValidCoords, reverseGeocodeCoords, isOnline } from '../utils/locationUtils';
 
 export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
   const { registerCommon, loginWithMobile, loginWithOtp, checkMobileRegistered, resetMobilePassword, setManualGpsLocation } = useAuth();
@@ -66,15 +68,10 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
   const canvasRef = useRef(null);
   const cameraInputFallbackRef = useRef(null);
 
-  // AUTOMATIC LOCATION (NO card, background GPS, top header only)
+  // STEP 5: Home Location (Exact Pin Required - No Manual Typing)
   const [locationStatus, setLocationStatus] = useState('detecting'); // 'detecting', 'detected', 'failed'
-  const [locationData, setLocationData] = useState({
-    latitude: 12.9716,
-    longitude: 77.5946,
-    city: 'Bangalore',
-    state: 'Karnataka',
-    address: 'Bangalore, Karnataka'
-  });
+  const [locationData, setLocationData] = useState(null);
+  const [locationError, setLocationError] = useState('');
 
   // UI state
   const [loading, setLoading] = useState(false);
@@ -115,23 +112,34 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
     en: 'English'
   }[activeLang] || 'English';
 
-  // FIX 3: Automatic Location detection in background on landing
+  // Background GPS check (optional helper; never falls back to fake coords)
   useEffect(() => {
-    let retryTimeout = null;
-
     const detectLocationAutomatically = () => {
       setLocationStatus('detecting');
       if (typeof navigator !== 'undefined' && navigator.geolocation) {
         navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            const coords = {
-              latitude: pos.coords.latitude,
-              longitude: pos.coords.longitude,
-              city: 'Bangalore',
-              state: 'Karnataka',
-              address: 'Bangalore, Karnataka'
+          async (pos) => {
+            const lat = pos.coords.latitude;
+            const lng = pos.coords.longitude;
+            let coords = {
+              latitude: lat,
+              longitude: lng,
+              city: 'Bengaluru',
+              area: '',
+              pincode: '',
+              fullAddress: `GPS Location (${lat.toFixed(5)}, ${lng.toFixed(5)})`,
+              address: `GPS (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
+              source: 'gps'
             };
-            setLocationData(coords);
+            if (isOnline()) {
+              try {
+                const resolved = await reverseGeocodeCoords(lat, lng);
+                coords = { ...resolved, source: 'gps' };
+              } catch {
+                // keep GPS coords
+              }
+            }
+            setLocationData((prev) => prev || coords);
             if (setManualGpsLocation) {
               setManualGpsLocation(coords);
             }
@@ -140,20 +148,6 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
           (err) => {
             console.warn('Automatic location unavailable:', err.message);
             setLocationStatus('failed');
-            // Silent fallback coordinates
-            const defaultCoords = {
-              latitude: 12.9716,
-              longitude: 77.5946,
-              city: 'Bangalore',
-              state: 'Karnataka',
-              address: 'Bangalore, Karnataka'
-            };
-            setLocationData(defaultCoords);
-            if (setManualGpsLocation) {
-              setManualGpsLocation(defaultCoords);
-            }
-            // Retry silently after 5 seconds in background
-            retryTimeout = setTimeout(detectLocationAutomatically, 5000);
           },
           { enableHighAccuracy: true, timeout: 6000 }
         );
@@ -163,10 +157,6 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
     };
 
     detectLocationAutomatically();
-
-    return () => {
-      if (retryTimeout) clearTimeout(retryTimeout);
-    };
   }, []);
 
   // 30-Second Countdown Timer for Resend OTP
@@ -203,16 +193,36 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
     return `${num.slice(0, 2)}XXX XX${num.slice(-3)}`;
   };
 
+  // Clean pasted/typed phone input to last 10 digits (auto-strips +91, spaces, dashes)
+  const cleanPhoneDigits = (raw) => {
+    let digits = String(raw || '').replace(/\D/g, '');
+    if (digits.length > 10) {
+      digits = digits.slice(-10);
+    }
+    return digits.slice(0, 10);
+  };
+
   // Mobile number input change
   const handleMobileChange = (e) => {
-    const rawVal = e.target.value.replace(/[^0-9]/g, '');
-    if (rawVal.length <= 10) {
-      setMobileNumber(rawVal);
-      if (otpSent && !isOtpVerified) {
-        setOtpSent(false);
-        setOtpDigits(['', '', '', '', '', '']);
-        setOtpError('');
-      }
+    const digits = cleanPhoneDigits(e.target.value);
+    setMobileNumber(digits);
+    if (otpSent && !isOtpVerified) {
+      setOtpSent(false);
+      setOtpDigits(['', '', '', '', '', '']);
+      setOtpError('');
+    }
+  };
+
+  // Mobile number paste (handles +91 97407 05123, 919740705123, 9740705123)
+  const handleMobilePaste = (e) => {
+    e.preventDefault();
+    const pasted = e.clipboardData?.getData('text') || '';
+    const digits = cleanPhoneDigits(pasted);
+    setMobileNumber(digits);
+    if (otpSent && !isOtpVerified) {
+      setOtpSent(false);
+      setOtpDigits(['', '', '', '', '', '']);
+      setOtpError('');
     }
   };
 
@@ -368,32 +378,22 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
     }
   };
 
-  // STEP COMPLETIONS (EXACTLY 4 STEPS)
+  // STEP COMPLETIONS (5 STEPS INCLUDING EXACT HOME LOCATION)
   const isStep1Complete = fullName.trim().length >= 2;
   const isStep2Complete = isValidIndianMobile(mobileNumber) && password.length >= 6;
   const isStep3Complete = Boolean(gender);
   const isStep4Complete = Boolean(profilePhoto);
-
-  console.log('[CommonRegisterScreen] Step status:', {
-    isStep1Complete,
-    isStep2Complete,
-    isStep3Complete,
-    isStep4Complete,
-    fullName,
-    mobileVerified: isOtpVerified,
-    mobileNumber,
-    gender,
-    profilePhoto: profilePhoto ? `${profilePhoto.slice(0, 30)}...` : ''
-  });
+  const isStep5Complete = hasValidCoords(locationData);
 
   const completedCount = [
     isStep1Complete,
     isStep2Complete,
     isStep3Complete,
-    isStep4Complete
+    isStep4Complete,
+    isStep5Complete
   ].filter(Boolean).length;
 
-  const isAllComplete = completedCount === 4;
+  const isAllComplete = completedCount === 5;
 
   const okLabel = activeLang === 'kn' ? 'ಸರಿ' : activeLang === 'te' ? 'సరి' : activeLang === 'ta' ? 'சரி' : activeLang === 'hi' ? 'सही' : 'OK';
 
@@ -416,6 +416,16 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
     }
     if (!isStep4Complete) {
       setRegisterError(tr('photoRequired'));
+      return;
+    }
+    if (!isOnline()) {
+      setLocationError('No internet connection. Please connect to the internet to set location.');
+      setRegisterError('No internet connection. Please connect to the internet to set location.');
+      return;
+    }
+    if (!isStep5Complete) {
+      setLocationError('Please select exact location from Maps');
+      setRegisterError('Please select exact location from Maps');
       return;
     }
 
@@ -621,18 +631,18 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
 
           {/* FIX 3: Automatic Location on Top Left (NO card on Page 2) */}
           <div className="flex items-center gap-1.5 text-xs font-black text-white truncate max-w-[165px]">
-          {locationStatus === 'detecting' && (
-            <span className="flex items-center gap-1 text-blue-100">
-              <RefreshCw size={12} className="animate-spin text-blue-200 shrink-0" />
-              <span className="truncate">{tr('locDetecting')}</span>
-            </span>
-          )}
-          {locationStatus === 'detected' && (
-            <span className="truncate">{tr('locDetected')}</span>
-          )}
-          {locationStatus === 'failed' && (
-            <span className="text-blue-100 truncate">{tr('locNotDetected')}</span>
-          )}
+            {locationStatus === 'detecting' && (
+              <span className="flex items-center gap-1 text-blue-100">
+                <RefreshCw size={12} className="animate-spin text-blue-200 shrink-0" />
+                <span className="truncate">{tr('locDetecting')}</span>
+              </span>
+            )}
+            {locationStatus === 'detected' && (
+              <span className="truncate">{tr('locDetected')}</span>
+            )}
+            {locationStatus === 'failed' && (
+              <span className="text-blue-100 truncate">{tr('locNotDetected')}</span>
+            )}
           </div>
         </div>
 
@@ -665,9 +675,8 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
                       setLanguage(item.code);
                       setIsLangDropdownOpen(false);
                     }}
-                    className={`w-full px-3.5 py-2 text-left font-black text-xs flex items-center justify-between hover:bg-blue-50 transition-colors ${
-                      activeLang === item.code ? 'text-blue-600 bg-blue-50/80' : 'text-slate-800'
-                    }`}
+                    className={`w-full px-3.5 py-2 text-left font-black text-xs flex items-center justify-between hover:bg-blue-50 transition-colors ${activeLang === item.code ? 'text-blue-600 bg-blue-50/80' : 'text-slate-800'
+                      }`}
                   >
                     <span>{item.name}</span>
                     {activeLang === item.code && <Check size={14} className="text-blue-600" />}
@@ -700,11 +709,10 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
               setLoginError(null);
               setLoginSuccessMsg(null);
             }}
-            className={`px-4 py-1.5 rounded-lg text-xs font-extrabold transition-all ${
-              authMode === 'register'
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className={`px-4 py-1.5 rounded-lg text-xs font-extrabold transition-all ${authMode === 'register'
+              ? 'bg-blue-600 text-white shadow-sm'
+              : 'text-slate-600 hover:text-slate-900'
+              }`}
           >
             New Registration
           </button>
@@ -719,11 +727,10 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
               setLoginError(null);
               setLoginSuccessMsg(null);
             }}
-            className={`px-4 py-1.5 rounded-lg text-xs font-extrabold transition-all ${
-              authMode === 'login'
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className={`px-4 py-1.5 rounded-lg text-xs font-extrabold transition-all ${authMode === 'login'
+              ? 'bg-blue-600 text-white shadow-sm'
+              : 'text-slate-600 hover:text-slate-900'
+              }`}
           >
             Login
           </button>
@@ -773,17 +780,19 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
                     <input
                       type="tel"
                       inputMode="numeric"
+                      autoComplete="tel"
                       maxLength={10}
                       value={mobileNumber}
                       onChange={handleMobileChange}
+                      onPaste={handleMobilePaste}
                       placeholder={tr('mobilePlaceholder')}
                       className="flex-1 px-3.5 py-3 border-2 border-slate-300 focus:border-blue-600 rounded-xl text-sm sm:text-base font-black tracking-wider text-slate-900 outline-none transition-all"
                       required
                     />
                   </div>
-                  {mobileNumber.length === 10 && !isValidIndianMobile(mobileNumber) && (
+                  {mobileNumber.length > 0 && (mobileNumber.length !== 10 || !isValidIndianMobile(mobileNumber)) && (
                     <p className="text-[11px] font-bold text-red-600 mt-1">
-                      Enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).
+                      Mobile number must be exactly 10 digits (starting with 6, 7, 8, or 9).
                     </p>
                   )}
                 </div>
@@ -881,13 +890,20 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
                         <input
                           type="tel"
                           inputMode="numeric"
+                          autoComplete="tel"
                           maxLength={10}
                           value={mobileNumber}
                           onChange={handleMobileChange}
+                          onPaste={handleMobilePaste}
                           placeholder={tr('mobilePlaceholder')}
                           className="flex-1 px-3.5 py-3 border-2 border-slate-300 focus:border-blue-600 rounded-xl text-sm font-black tracking-wider text-slate-900 outline-none"
                         />
                       </div>
+                      {mobileNumber.length > 0 && (mobileNumber.length !== 10 || !isValidIndianMobile(mobileNumber)) && (
+                        <p className="text-[11px] font-bold text-red-600 mt-1">
+                          Mobile number must be exactly 10 digits (starting with 6, 7, 8, or 9).
+                        </p>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -999,13 +1015,20 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
                         <input
                           type="tel"
                           inputMode="numeric"
+                          autoComplete="tel"
                           maxLength={10}
                           value={mobileNumber}
                           onChange={handleMobileChange}
+                          onPaste={handleMobilePaste}
                           placeholder={tr('mobilePlaceholder')}
                           className="flex-1 px-3.5 py-3 border-2 border-slate-300 focus:border-blue-600 rounded-xl text-sm font-black tracking-wider text-slate-900 outline-none"
                         />
                       </div>
+                      {mobileNumber.length > 0 && (mobileNumber.length !== 10 || !isValidIndianMobile(mobileNumber)) && (
+                        <p className="text-[11px] font-bold text-red-600 mt-1">
+                          Mobile number must be exactly 10 digits (starting with 6, 7, 8, or 9).
+                        </p>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -1054,348 +1077,359 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
           )}
         </div>
       ) : (
-      /* MAIN REGISTRATION FORM - EXACTLY 4 STEPS */
-      <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-4 max-w-lg mx-auto w-full pb-8">
-        
-        {/* ========================================================
+        /* MAIN REGISTRATION FORM - EXACTLY 4 STEPS */
+        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-4 max-w-lg mx-auto w-full pb-8">
+
+          {/* ========================================================
             STEP 1: FULL NAME
            ======================================================== */}
-        <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${
-          isStep1Complete ? 'border-emerald-300 bg-emerald-50/20' : 'border-slate-200'
-        }`}>
-          <div className="flex items-center justify-between mb-2">
-            <label className="text-sm font-black text-slate-800 flex items-center gap-1.5">
-              <User size={16} className="text-blue-600" />
-              <span>{tr('fullNameLabel')}</span>
-            </label>
-            {isStep1Complete && (
-              <span className="text-emerald-700 bg-emerald-100 text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1">
-                <Check size={12} strokeWidth={3} /> {okLabel}
-              </span>
-            )}
-          </div>
-          <input
-            type="text"
-            value={fullName}
-            onChange={(e) => setFullName(e.target.value)}
-            placeholder={tr('fullNamePlaceholder')}
-            className="w-full px-3.5 py-3 border-2 border-slate-300 focus:border-blue-600 focus:bg-white rounded-xl text-sm sm:text-base font-bold text-slate-900 outline-none transition-all"
-            required
-          />
-        </section>
-
-        {/* ========================================================
-            STEP 2: MOBILE NUMBER + OTP (TOGETHER IN SAME CARD)
-           ======================================================== */}
-        <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${
-          isStep2Complete ? 'border-emerald-400 bg-emerald-50/30' : 'border-slate-200'
-        }`}>
-          <div className="flex items-center justify-between mb-2">
-            <label className="text-sm font-black text-slate-800 flex items-center gap-1.5">
-              <Phone size={16} className={isStep2Complete ? 'text-emerald-600' : 'text-blue-600'} />
-              <span>{tr('mobileOtpLabel')}</span>
-            </label>
-            {isStep2Complete && (
-              <span className="text-emerald-700 bg-emerald-100 text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1">
-                <Check size={12} strokeWidth={3} /> {tr('mobileVerified')}
-              </span>
-            )}
-          </div>
-
-          {/* 1. Mobile Number Input Row */}
-          <div className="flex gap-2">
-            <div className="flex items-center px-3 bg-slate-100 border-2 border-slate-300 rounded-xl font-black text-slate-700 text-sm">
-              🇮🇳 +91
+          <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${isStep1Complete ? 'border-emerald-300 bg-emerald-50/20' : 'border-slate-200'
+            }`}>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-sm font-black text-slate-800 flex items-center gap-1.5">
+                <User size={16} className="text-blue-600" />
+                <span>{tr('fullNameLabel')}</span>
+              </label>
+              {isStep1Complete && (
+                <span className="text-emerald-700 bg-emerald-100 text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <Check size={12} strokeWidth={3} /> {okLabel}
+                </span>
+              )}
             </div>
             <input
-              type="tel"
-              inputMode="numeric"
-              maxLength={10}
-              disabled={isOtpVerified}
-              value={mobileNumber}
-              onChange={handleMobileChange}
-              placeholder={tr('mobilePlaceholder')}
-              className={`flex-1 px-3.5 py-3 border-2 rounded-xl text-sm sm:text-base font-black tracking-wider text-slate-900 outline-none transition-all ${
-                isOtpVerified
+              type="text"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder={tr('fullNamePlaceholder')}
+              className="w-full px-3.5 py-3 border-2 border-slate-300 focus:border-blue-600 focus:bg-white rounded-xl text-sm sm:text-base font-bold text-slate-900 outline-none transition-all"
+              required
+            />
+          </section>
+
+          {/* ========================================================
+            STEP 2: MOBILE NUMBER + OTP (TOGETHER IN SAME CARD)
+           ======================================================== */}
+          <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${isStep2Complete ? 'border-emerald-400 bg-emerald-50/30' : 'border-slate-200'
+            }`}>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-sm font-black text-slate-800 flex items-center gap-1.5">
+                <Phone size={16} className={isStep2Complete ? 'text-emerald-600' : 'text-blue-600'} />
+                <span>{tr('mobileOtpLabel')}</span>
+              </label>
+              {isStep2Complete && (
+                <span className="text-emerald-700 bg-emerald-100 text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <Check size={12} strokeWidth={3} /> {tr('mobileVerified')}
+                </span>
+              )}
+            </div>
+
+            {/* 1. Mobile Number Input Row */}
+            <div className="flex gap-2">
+              <div className="flex items-center px-3 bg-slate-100 border-2 border-slate-300 rounded-xl font-black text-slate-700 text-sm">
+                🇮🇳 +91
+              </div>
+              <input
+                type="tel"
+                inputMode="numeric"
+                autoComplete="tel"
+                maxLength={10}
+                disabled={isOtpVerified}
+                value={mobileNumber}
+                onChange={handleMobileChange}
+                onPaste={handleMobilePaste}
+                placeholder={tr('mobilePlaceholder')}
+                className={`flex-1 px-3.5 py-3 border-2 rounded-xl text-sm sm:text-base font-black tracking-wider text-slate-900 outline-none transition-all ${isOtpVerified
                   ? 'bg-slate-100 border-slate-300 text-slate-500'
                   : 'border-slate-300 focus:border-blue-600'
-              }`}
-            />
-          </div>
-          {mobileNumber.length === 10 && !isValidIndianMobile(mobileNumber) && (
-            <p className="text-[11px] font-bold text-red-600 mt-1">
-              Enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).
-            </p>
-          )}
-
-          {/* Password Field (Mobile-Only UI, used with hidden email for Firebase Auth) */}
-          <div className="mt-3">
-            <label className="text-xs font-black text-slate-700 flex items-center gap-1.5 mb-1.5">
-              <Lock size={14} className="text-blue-600" />
-              <span>Create Password *</span>
-            </label>
-            <div className="relative">
-              <input
-                type={showPassword ? 'text' : 'password'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Min 6 characters"
-                className="w-full px-3.5 py-2.5 pr-10 border-2 border-slate-300 focus:border-blue-600 rounded-xl text-sm font-bold text-slate-900 outline-none transition-all"
-                required
+                  }`}
               />
-              <button
-                type="button"
-                onClick={() => setShowPassword(!showPassword)}
-                className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-800"
-              >
-                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-              </button>
             </div>
-          </div>
+            {mobileNumber.length > 0 && (mobileNumber.length !== 10 || !isValidIndianMobile(mobileNumber)) && (
+              <p className="text-[11px] font-bold text-red-600 mt-1">
+                Mobile number must be exactly 10 digits (starting with 6, 7, 8, or 9).
+              </p>
+            )}
 
-          {/* 2. Send OTP Button (shows when 10 digits entered, not yet verified) */}
-          {!isOtpVerified && !otpSent && mobileNumber.length === 10 && (
-            <button
-              type="button"
-              onClick={handleSendOtp}
-              disabled={loading}
-              className="w-full mt-3 py-3 px-4 bg-slate-900 hover:bg-black text-white font-black text-sm rounded-xl shadow-md transition-all active:scale-[0.98] flex items-center justify-center gap-2"
-            >
-              {loading ? <RefreshCw size={16} className="animate-spin" /> : <span>{tr('sendOtpBtn')}</span>}
-            </button>
-          )}
-
-          {/* 3. Inline OTP Verification inside the same card */}
-          {otpSent && !isOtpVerified && (
-            <div className="mt-3.5 bg-blue-50/80 p-3.5 rounded-xl border border-blue-200 space-y-3 animate-fadeIn">
-              <div className="text-center space-y-1">
-                <p className="text-xs font-black text-blue-950">
-                  {tr('otpSentTo')} +91 {maskMobile(mobileNumber)}
-                </p>
-                <span className="inline-block px-2.5 py-0.5 bg-yellow-300 border border-yellow-500 rounded-md text-[11px] font-black text-slate-950">
-                  Demo OTP: 123456
-                </span>
-              </div>
-
-              {/* 6 OTP Boxes in One Row */}
-              <div className="flex justify-center gap-2" onPaste={handleOtpPaste}>
-                {otpDigits.map((digit, index) => (
+              {/* Password Field (Mobile-Only UI, used with hidden email for Firebase Auth) */}
+              <div className="mt-3">
+                <label className="text-xs font-black text-slate-700 flex items-center gap-1.5 mb-1.5">
+                  <Lock size={14} className="text-blue-600" />
+                  <span>Create Password *</span>
+                </label>
+                <div className="relative">
                   <input
-                    key={index}
-                    ref={(el) => (otpInputRefs.current[index] = el)}
-                    type="text"
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    maxLength={1}
-                    value={digit}
-                    onChange={(e) => handleOtpBoxChange(index, e.target.value)}
-                    onKeyDown={(e) => handleOtpKeyDown(index, e)}
-                    className="w-10 h-12 text-center text-xl font-black bg-white text-slate-900 border-2 border-blue-300 focus:border-blue-600 rounded-xl shadow-sm outline-none transition-all"
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Min 6 characters"
+                    className="w-full px-3.5 py-2.5 pr-10 border-2 border-slate-300 focus:border-blue-600 rounded-xl text-sm font-bold text-slate-900 outline-none transition-all"
+                    required
                   />
-                ))}
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-800"
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
               </div>
 
-              {/* Red Wrong OTP notice */}
-              {otpError && (
-                <div className="text-center text-xs font-black text-red-600 animate-shake">
-                  {tr('wrongOtp')}
+              {/* 2. Send OTP Button (shows when 10 digits entered, not yet verified) */}
+              {!isOtpVerified && !otpSent && mobileNumber.length === 10 && (
+                <button
+                  type="button"
+                  onClick={handleSendOtp}
+                  disabled={loading}
+                  className="w-full mt-3 py-3 px-4 bg-slate-900 hover:bg-black text-white font-black text-sm rounded-xl shadow-md transition-all active:scale-[0.98] flex items-center justify-center gap-2"
+                >
+                  {loading ? <RefreshCw size={16} className="animate-spin" /> : <span>{tr('sendOtpBtn')}</span>}
+                </button>
+              )}
+
+              {/* 3. Inline OTP Verification inside the same card */}
+              {otpSent && !isOtpVerified && (
+                <div className="mt-3.5 bg-blue-50/80 p-3.5 rounded-xl border border-blue-200 space-y-3 animate-fadeIn">
+                  <div className="text-center space-y-1">
+                    <p className="text-xs font-black text-blue-950">
+                      {tr('otpSentTo')} +91 {maskMobile(mobileNumber)}
+                    </p>
+                    <span className="inline-block px-2.5 py-0.5 bg-yellow-300 border border-yellow-500 rounded-md text-[11px] font-black text-slate-950">
+                      Demo OTP: 123456
+                    </span>
+                  </div>
+
+                  {/* 6 OTP Boxes in One Row */}
+                  <div className="flex justify-center gap-2" onPaste={handleOtpPaste}>
+                    {otpDigits.map((digit, index) => (
+                      <input
+                        key={index}
+                        ref={(el) => (otpInputRefs.current[index] = el)}
+                        type="text"
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        maxLength={1}
+                        value={digit}
+                        onChange={(e) => handleOtpBoxChange(index, e.target.value)}
+                        onKeyDown={(e) => handleOtpKeyDown(index, e)}
+                        className="w-10 h-12 text-center text-xl font-black bg-white text-slate-900 border-2 border-blue-300 focus:border-blue-600 rounded-xl shadow-sm outline-none transition-all"
+                      />
+                    ))}
+                  </div>
+
+                  {/* Red Wrong OTP notice */}
+                  {otpError && (
+                    <div className="text-center text-xs font-black text-red-600 animate-shake">
+                      {tr('wrongOtp')}
+                    </div>
+                  )}
+
+                  {/* Verify OTP Button */}
+                  <button
+                    type="button"
+                    onClick={handleVerifyOtp}
+                    disabled={otpDigits.join('').length < 6 || loading}
+                    className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white font-black text-sm rounded-xl shadow-md transition-all active:scale-[0.98] flex items-center justify-center gap-1.5"
+                  >
+                    {loading ? <RefreshCw size={16} className="animate-spin" /> : <Check size={16} strokeWidth={3} />}
+                    <span>{tr('verifyBtn')}</span>
+                  </button>
+
+                  {/* Resend OTP text with 30s timer */}
+                  <div className="text-center pt-0.5">
+                    {isTimerActive ? (
+                      <span className="text-xs font-bold text-slate-500">
+                        {tr('didntReceive').replace('{seconds}', resendTimer)}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleSendOtp}
+                        disabled={loading}
+                        className="text-xs font-black text-blue-700 hover:underline inline-block"
+                      >
+                        {tr('resendBtn')}
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
-              {/* Verify OTP Button */}
-              <button
-                type="button"
-                onClick={handleVerifyOtp}
-                disabled={otpDigits.join('').length < 6 || loading}
-                className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white font-black text-sm rounded-xl shadow-md transition-all active:scale-[0.98] flex items-center justify-center gap-1.5"
-              >
-                {loading ? <RefreshCw size={16} className="animate-spin" /> : <Check size={16} strokeWidth={3} />}
-                <span>{tr('verifyBtn')}</span>
-              </button>
+              {/* 4. Success State inside Card */}
+              {isOtpVerified && (
+                <div className="mt-3 flex items-center gap-2 p-2.5 bg-emerald-100/90 border border-emerald-300 rounded-xl text-emerald-800 text-xs sm:text-sm font-black">
+                  <CheckCircle2 size={18} className="text-emerald-700 shrink-0" />
+                  <span>{tr('mobileVerified')}</span>
+                </div>
+              )}
+          </section>
 
-              {/* Resend OTP text with 30s timer */}
-              <div className="text-center pt-0.5">
-                {isTimerActive ? (
-                  <span className="text-xs font-bold text-slate-500">
-                    {tr('didntReceive').replace('{seconds}', resendTimer)}
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleSendOtp}
-                    disabled={loading}
-                    className="text-xs font-black text-blue-700 hover:underline inline-block"
-                  >
-                    {tr('resendBtn')}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* 4. Success State inside Card */}
-          {isOtpVerified && (
-            <div className="mt-3 flex items-center gap-2 p-2.5 bg-emerald-100/90 border border-emerald-300 rounded-xl text-emerald-800 text-xs sm:text-sm font-black">
-              <CheckCircle2 size={18} className="text-emerald-700 shrink-0" />
-              <span>{tr('mobileVerified')}</span>
-            </div>
-          )}
-        </section>
-
-        {/* ========================================================
+          {/* ========================================================
             STEP 3: GENDER (3 BIG BUTTONS)
            ======================================================== */}
-        <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${
-          isStep3Complete ? 'border-emerald-300 bg-emerald-50/20' : 'border-slate-200'
-        }`}>
-          <div className="flex items-center justify-between mb-2.5">
-            <label className="text-sm font-black text-slate-800 flex items-center gap-1.5">
-              <span>{tr('genderLabel')}</span>
-            </label>
-            {isStep3Complete && (
-              <span className="text-emerald-700 bg-emerald-100 text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1">
-                <Check size={12} strokeWidth={3} /> {gender === 'Male' ? tr('genderMale') : gender === 'Female' ? tr('genderFemale') : tr('genderOther')}
-              </span>
-            )}
-          </div>
+          <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${isStep3Complete ? 'border-emerald-300 bg-emerald-50/20' : 'border-slate-200'
+            }`}>
+            <div className="flex items-center justify-between mb-2.5">
+              <label className="text-sm font-black text-slate-800 flex items-center gap-1.5">
+                <span>{tr('genderLabel')}</span>
+              </label>
+              {isStep3Complete && (
+                <span className="text-emerald-700 bg-emerald-100 text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <Check size={12} strokeWidth={3} /> {gender === 'Male' ? tr('genderMale') : gender === 'Female' ? tr('genderFemale') : tr('genderOther')}
+                </span>
+              )}
+            </div>
 
-          <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
-            {[
-              { id: 'Male', label: tr('genderMale'), icon: '👨' },
-              { id: 'Female', label: tr('genderFemale'), icon: '👩' },
-              { id: 'Other', label: tr('genderOther'), icon: '⚧️' },
-            ].map((option) => {
-              const isSelected = gender === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  onClick={() => setGender(option.id)}
-                  className={`py-3.5 px-2 rounded-2xl border-2 font-black text-xs sm:text-sm flex flex-col items-center justify-center gap-1 transition-all active:scale-95 shadow-sm ${
-                    isSelected
+            <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
+              {[
+                { id: 'Male', label: tr('genderMale'), icon: '👨' },
+                { id: 'Female', label: tr('genderFemale'), icon: '👩' },
+                { id: 'Other', label: tr('genderOther'), icon: '⚧️' },
+              ].map((option) => {
+                const isSelected = gender === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => setGender(option.id)}
+                    className={`py-3.5 px-2 rounded-2xl border-2 font-black text-xs sm:text-sm flex flex-col items-center justify-center gap-1 transition-all active:scale-95 shadow-sm ${isSelected
                       ? 'bg-blue-600 text-white border-blue-700 shadow-md ring-2 ring-blue-300'
                       : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
-                  }`}
-                >
-                  <span className="text-xl sm:text-2xl">{option.icon}</span>
-                  <span className="text-center leading-tight">{option.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+                      }`}
+                  >
+                    <span className="text-xl sm:text-2xl">{option.icon}</span>
+                    <span className="text-center leading-tight">{option.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
 
-        {/* ========================================================
+          {/* ========================================================
             STEP 4: PROFILE PHOTO (CAMERA ONLY - ZERO GALLERY/UPLOAD)
            ======================================================== */}
-        <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${
-          isStep4Complete ? 'border-emerald-300 bg-emerald-50/20' : 'border-slate-200'
-        }`}>
-          <div className="flex items-center justify-between mb-2">
-            <label className="text-sm font-black text-slate-800 flex items-center gap-1.5">
-              <Camera size={16} className="text-blue-600" />
-              <span>{tr('photoLabel')}</span>
-            </label>
-            {isStep4Complete && (
-              <span className="text-emerald-700 bg-emerald-100 text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1">
-                <Check size={12} strokeWidth={3} /> {okLabel}
-              </span>
-            )}
-          </div>
-
-          <p className="text-[11px] font-bold text-slate-500 mb-3">
-            {tr('photoNotice')}
-          </p>
-
-          <div className="flex flex-col items-center justify-center gap-3">
-            {profilePhoto ? (
-              <div className="flex flex-col items-center gap-2">
-                <div className="relative">
-                  <img
-                    src={profilePhoto}
-                    alt="Captured Profile"
-                    className="w-24 h-24 sm:w-28 sm:h-28 rounded-full object-cover border-4 border-emerald-500 shadow-md"
-                  />
-                  <div className="absolute bottom-0 right-0 p-1.5 bg-emerald-600 text-white rounded-full shadow-md">
-                    <Check size={16} strokeWidth={3} />
-                  </div>
-                </div>
-
-                <span className="text-xs font-black text-emerald-700">
-                  {tr('photoCaptured')}
+          <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${isStep4Complete ? 'border-emerald-300 bg-emerald-50/20' : 'border-slate-200'
+            }`}>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-sm font-black text-slate-800 flex items-center gap-1.5">
+                <Camera size={16} className="text-blue-600" />
+                <span>{tr('photoLabel')}</span>
+              </label>
+              {isStep4Complete && (
+                <span className="text-emerald-700 bg-emerald-100 text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <Check size={12} strokeWidth={3} /> {okLabel}
                 </span>
+              )}
+            </div>
 
+            <p className="text-[11px] font-bold text-slate-500 mb-3">
+              {tr('photoNotice')}
+            </p>
+
+            <div className="flex flex-col items-center justify-center gap-3">
+              {profilePhoto ? (
+                <div className="flex flex-col items-center gap-2">
+                  <div className="relative">
+                    <img
+                      src={profilePhoto}
+                      alt="Captured Profile"
+                      className="w-24 h-24 sm:w-28 sm:h-28 rounded-full object-cover border-4 border-emerald-500 shadow-md"
+                    />
+                    <div className="absolute bottom-0 right-0 p-1.5 bg-emerald-600 text-white rounded-full shadow-md">
+                      <Check size={16} strokeWidth={3} />
+                    </div>
+                  </div>
+
+                  <span className="text-xs font-black text-emerald-700">
+                    {tr('photoCaptured')}
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={handleStartCamera}
+                    className="mt-1 px-4 py-2 bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 text-slate-800 rounded-xl font-black text-xs flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
+                  >
+                    <RotateCcw size={14} />
+                    <span>{tr('retakeButton')}</span>
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
                   onClick={handleStartCamera}
-                  className="mt-1 px-4 py-2 bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 text-slate-800 rounded-xl font-black text-xs flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
+                  className="w-full py-4 px-4 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-black text-sm sm:text-base rounded-2xl shadow-md transition-all active:scale-[0.98] flex items-center justify-center gap-2 border-2 border-blue-700"
                 >
-                  <RotateCcw size={14} />
-                  <span>{tr('retakeButton')}</span>
+                  <Camera size={20} strokeWidth={2.5} />
+                  <span>{tr('takePhotoButton')}</span>
+                </button>
+              )}
+            </div>
+          </section>
+
+          {/* ========================================================
+            STEP 5: HOME LOCATION (EXACT GPS OR MAP PIN ONLY)
+           ======================================================== */}
+          <section className={`p-4 rounded-2xl border-2 bg-white transition-all shadow-sm ${isStep5Complete ? 'border-emerald-300 bg-emerald-50/20' : 'border-slate-200'}`}>
+            <ExactLocationPicker
+              value={locationData}
+              onChange={(loc) => {
+                setLocationData(loc);
+                setLocationError('');
+                if (setManualGpsLocation) setManualGpsLocation(loc);
+              }}
+              label="5. Home Location *"
+              helperText="Required: Choose Use My Current Location or Set from Maps."
+              error={locationError}
+              mapTitle="Set Your Home Location"
+            />
+          </section>
+
+          {/* ========================================================
+            BOTTOM ACTION & COMPLETION STATUS (5 STEPS REQUIRED)
+           ======================================================== */}
+          <div className="pt-2">
+            {registerError && (
+              <div className="mb-3 p-3 bg-red-50 border-2 border-red-300 rounded-2xl flex items-center gap-2 text-red-800 text-xs sm:text-sm font-bold shadow-sm">
+                <AlertCircle size={18} className="shrink-0 text-red-600" />
+                <span className="flex-1">{registerError}</span>
+                <button
+                  type="button"
+                  onClick={() => setRegisterError(null)}
+                  className="p-1"
+                  aria-label="Dismiss error"
+                >
+                  <X size={16} />
                 </button>
               </div>
-            ) : (
-              <button
-                type="button"
-                onClick={handleStartCamera}
-                className="w-full py-4 px-4 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-black text-sm sm:text-base rounded-2xl shadow-md transition-all active:scale-[0.98] flex items-center justify-center gap-2 border-2 border-blue-700"
-              >
-                <Camera size={20} strokeWidth={2.5} />
-                <span>{tr('takePhotoButton')}</span>
-              </button>
             )}
-          </div>
-        </section>
 
-        {/* ========================================================
-            BOTTOM ACTION & COMPLETION STATUS (4 STEPS REQUIRED)
-           ======================================================== */}
-        <div className="pt-2">
-          {registerError && (
-            <div className="mb-3 p-3 bg-red-50 border-2 border-red-300 rounded-2xl flex items-center gap-2 text-red-800 text-xs sm:text-sm font-bold shadow-sm">
-              <AlertCircle size={18} className="shrink-0 text-red-600" />
-              <span className="flex-1">{registerError}</span>
-              <button
-                type="button"
-                onClick={() => setRegisterError(null)}
-                className="p-1"
-                aria-label="Dismiss error"
-              >
-                <X size={16} />
-              </button>
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={loading || !isAllComplete}
-            className={`w-full py-4 px-4 rounded-2xl font-black text-sm sm:text-base shadow-xl flex items-center justify-center gap-2 transition-all duration-150 active:scale-[0.98] ${
-              isAllComplete
+            <button
+              type="submit"
+              disabled={loading}
+              className={`w-full py-4 px-4 rounded-2xl font-black text-sm sm:text-base shadow-xl flex items-center justify-center gap-2 transition-all duration-150 active:scale-[0.98] ${isAllComplete
                 ? 'bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white shadow-emerald-600/30 ring-2 ring-emerald-400'
-                : 'bg-slate-300 text-slate-500 cursor-not-allowed'
-            }`}
-          >
-            {loading ? (
-              <RefreshCw size={22} className="animate-spin" />
-            ) : (
-              <>
-                <span>{tr('continueBtn')}</span>
-                <ArrowRight size={20} strokeWidth={2.5} />
-              </>
-            )}
-          </button>
+                : 'bg-slate-800 hover:bg-slate-900 text-white'
+                }`}
+            >
+              {loading ? (
+                <RefreshCw size={22} className="animate-spin" />
+              ) : (
+                <>
+                  <span>{tr('continueBtn')}</span>
+                  <ArrowRight size={20} strokeWidth={2.5} />
+                </>
+              )}
+            </button>
 
-          {/* Bottom text: "All 4 steps above are required (0/4)" */}
-          <p className="text-center text-xs font-bold text-slate-500 mt-2.5">
-            {tr('allFourRequired')} ({completedCount}/4)
-          </p>
+            <p className="text-center text-xs font-bold text-slate-500 mt-2.5">
+              All 5 steps above are required ({completedCount}/5)
+            </p>
 
-          {/* Temporary live debug line */}
-          <p className="text-center text-[11px] font-mono text-slate-500 mt-1" data-testid="step-debug-line">
-            {`Step1: ${isStep1Complete} Step2: ${isStep2Complete} Step3: ${isStep3Complete} Step4: ${isStep4Complete}`}
-          </p>
-        </div>
-      </form>
+            <p className="text-center text-[11px] font-mono text-slate-500 mt-1" data-testid="step-debug-line">
+              {`Step1: ${isStep1Complete} Step2: ${isStep2Complete} Step3: ${isStep3Complete} Step4: ${isStep4Complete} Step5: ${isStep5Complete}`}
+            </p>
+          </div>
+        </form>
       )}
 
       {/* ========================================================

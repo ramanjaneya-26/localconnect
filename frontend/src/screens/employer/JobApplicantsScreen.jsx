@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Users,
   ChevronLeft,
@@ -14,17 +14,32 @@ import {
   Clock,
   Star,
   AlertTriangle,
-  ShieldCheck
+  ShieldCheck,
+  MessageSquare,
+  KeyRound,
+  CreditCard
 } from 'lucide-react';
+import {
+  formatAvailabilityLabel,
+  doesWorkerMatchJobSchedule
+} from '../../utils/availabilityUtils';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { useAuth } from '../../context/AuthContext';
 import { NewUserBadge } from '../../components/NewUserBadge';
+import { PaymentModal } from '../../components/PaymentModal';
 import {
   subscribeJobApplicationsForPost,
   updateApplicationStatus,
-  rateWorkerByEmployer
+  rateWorkerByEmployer,
+  createOrGetChatThread,
+  verifyWorkDayOtp,
+  markApplicationIncomplete
 } from '../../services/firestoreService';
+import {
+  PAYMENT_METHODS,
+  markPaymentByEmployer
+} from '../../services/paymentService';
 
 function computeReliabilityPct(stats) {
   const completed = Number(stats?.totalCompleted || 0);
@@ -35,7 +50,7 @@ function computeReliabilityPct(stats) {
   return Math.round((completed / denom) * 100);
 }
 
-export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
+export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack, onApplicantConfirmed, onOpenChat }) {
   const { currentUser } = useAuth();
   const [job, setJob] = useState(null);
   const [applicants, setApplicants] = useState([]);
@@ -48,6 +63,19 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
   const [submittingRating, setSubmittingRating] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [otpTargetApp, setOtpTargetApp] = useState(null);
+  const [otpBoxes, setOtpBoxes] = useState(['', '', '', '']);
+  const [otpVerifyError, setOtpVerifyError] = useState('');
+  const [verifyingOtp, setVerifyingOtp] = useState(false);
+  const otpInputRefs = useRef([]);
+  const [completeModalApp, setCompleteModalApp] = useState(null);
+  const [showIncompletePicker, setShowIncompletePicker] = useState(false);
+  const [incompleteReason, setIncompleteReason] = useState('Left Early');
+  const [completingWork, setCompletingWork] = useState(false);
+  const [paymentModalData, setPaymentModalData] = useState(null);
+  const [paymentMethodMap, setPaymentMethodMap] = useState({});
+  const [paymentAmountMap, setPaymentAmountMap] = useState({});
+  const [payingAppId, setPayingAppId] = useState(null);
 
   useEffect(() => {
     if (!jobId) {
@@ -62,7 +90,7 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
     });
 
     const unsubApps = subscribeJobApplicationsForPost(jobId, (list) => {
-      setApplicants(list);
+      setApplicants((list || []).filter((a) => String(a.status || '').toLowerCase() !== 'withdrawn'));
       setLoading(false);
     });
 
@@ -73,12 +101,17 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
   }, [jobId]);
 
   const handleStatusChange = async (application, newStatus) => {
+    if (newStatus === 'Accepted' && String(application.status || '').toLowerCase() === 'accepted') {
+      setErrorMsg('Already accepted');
+      return;
+    }
     try {
       setUpdatingId(application.applicationId || application.id);
       setErrorMsg('');
       setSuccessMsg('');
       const employerId = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
-      await updateApplicationStatus({ application, newStatus, employerId });
+      const employerName = currentUser?.fullName || currentUser?.name || job?.employerName || 'Employer';
+      await updateApplicationStatus({ application, newStatus, employerId, employerName });
       setSuccessMsg(`Application marked as ${newStatus}.`);
       if (newStatus === 'Accepted' && onApplicantConfirmed) {
         onApplicantConfirmed();
@@ -87,6 +120,31 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
       setErrorMsg(err?.message || 'Failed to update application status');
     } finally {
       setUpdatingId(null);
+    }
+  };
+
+  const handleOpenWorkerChat = async (application) => {
+    try {
+      const employerId = String(currentUser?.uid || currentUser?.firebaseUid || currentUser?.id || '');
+      const workerId = String(application?.workerId || '');
+      const jid = String(application?.jobPostId || jobId || '');
+      const u = application?.userProfile || {};
+      const wp = application?.workerProfile || {};
+      const workerName = application?.workerName || u.fullName || wp.fullName || 'Worker';
+      const thread = await createOrGetChatThread({
+        jobId: jid,
+        jobTitle: job?.title || application?.jobTitle || 'Job',
+        employerId,
+        employerName: currentUser?.fullName || currentUser?.name || job?.employerName || 'Employer',
+        workerId,
+        workerName,
+        initialSystemMessage: `You accepted ${workerName} for this job`
+      });
+      if (onOpenChat) {
+        onOpenChat(thread);
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Could not open chat');
     }
   };
 
@@ -109,6 +167,153 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
       setErrorMsg(err?.message || 'Failed to submit rating');
     } finally {
       setSubmittingRating(false);
+    }
+  };
+
+  const handleOpenOtpVerifyModal = (application) => {
+    setOtpTargetApp(application);
+    setOtpBoxes(['', '', '', '']);
+    setOtpVerifyError('');
+    setTimeout(() => {
+      otpInputRefs.current[0]?.focus();
+    }, 100);
+  };
+
+  const handleOtpBoxInput = (idx, val) => {
+    setOtpVerifyError('');
+    const digit = String(val || '').replace(/\D/g, '').slice(-1);
+    const next = [...otpBoxes];
+    next[idx] = digit;
+    setOtpBoxes(next);
+    if (digit && idx < 3) {
+      otpInputRefs.current[idx + 1]?.focus();
+    }
+  };
+
+  const handleOtpBoxKeyDown = (idx, e) => {
+    if (e.key === 'Backspace' && !otpBoxes[idx] && idx > 0) {
+      otpInputRefs.current[idx - 1]?.focus();
+    }
+  };
+
+  const handleOtpBoxPaste = (e) => {
+    e.preventDefault();
+    const digits = (e.clipboardData?.getData('text') || '').replace(/\D/g, '').slice(0, 4).split('');
+    if (digits.length === 0) return;
+    setOtpBoxes([digits[0] || '', digits[1] || '', digits[2] || '', digits[3] || '']);
+    setOtpVerifyError('');
+  };
+
+  const handleConfirmVerifyOtp = async (e) => {
+    e.preventDefault();
+    if (!otpTargetApp) return;
+    const code = otpBoxes.join('');
+    if (code.length !== 4) {
+      setOtpVerifyError('Please enter all 4 digits.');
+      return;
+    }
+    try {
+      setVerifyingOtp(true);
+      setOtpVerifyError('');
+      const employerId = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
+      const res = await verifyWorkDayOtp({
+        applicationId: otpTargetApp.applicationId || otpTargetApp.id,
+        enteredOtp: code,
+        employerId
+      });
+      setOtpTargetApp(null);
+      setOtpBoxes(['', '', '', '']);
+      setSuccessMsg(`✓ Worker Verified - Work Started at ${res.timeLabel || 'now'}`);
+    } catch (err) {
+      setOtpVerifyError(err?.message || 'Wrong OTP. Ask worker again.');
+    } finally {
+      setVerifyingOtp(false);
+    }
+  };
+
+  const handleOpenCompleteModal = (application) => {
+    const stLower = String(application?.status || '').toLowerCase();
+    const isOtpVerified = stLower === 'started' || stLower === 'verified' || application?.otpStatus === 'verified';
+    if (!isOtpVerified) {
+      setErrorMsg('First verify OTP to start work.');
+      return;
+    }
+    setCompleteModalApp(application);
+    setShowIncompletePicker(false);
+    setIncompleteReason('Left Early');
+  };
+
+  const handleConfirmWorkCompleted = async () => {
+    if (!completeModalApp) return;
+    try {
+      setCompletingWork(true);
+      setErrorMsg('');
+      const employerId = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
+      const employerName = currentUser?.fullName || currentUser?.name || job?.employerName || 'Employer';
+      await updateApplicationStatus({
+        application: completeModalApp,
+        newStatus: 'Completed',
+        employerId,
+        employerName
+      });
+      setCompleteModalApp(null);
+      setSuccessMsg('✓ Work Completed! Worker has been notified.');
+    } catch (err) {
+      setErrorMsg(err?.message || 'Could not mark work completed');
+    } finally {
+      setCompletingWork(false);
+    }
+  };
+
+  const handleConfirmIncomplete = async (reasonChoice) => {
+    if (!completeModalApp) return;
+    try {
+      setCompletingWork(true);
+      setErrorMsg('');
+      const employerId = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
+      const employerName = currentUser?.fullName || currentUser?.name || job?.employerName || 'Employer';
+      await markApplicationIncomplete({
+        application: completeModalApp,
+        employerId,
+        employerName,
+        reason: reasonChoice || incompleteReason
+      });
+      setCompleteModalApp(null);
+      setShowIncompletePicker(false);
+      setSuccessMsg(`Marked as ${reasonChoice || incompleteReason}. Worker notified.`);
+    } catch (err) {
+      setErrorMsg(err?.message || 'Could not update status');
+    } finally {
+      setCompletingWork(false);
+    }
+  };
+
+  const handleEmployerMarkPaid = async (app, defaultWage) => {
+    const appId = app.applicationId || app.id;
+    const method = paymentMethodMap[appId] || 'Cash';
+    const amount = paymentAmountMap[appId] !== undefined ? paymentAmountMap[appId] : defaultWage;
+    try {
+      setPayingAppId(appId);
+      setErrorMsg('');
+      const employerId = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
+      const employerName = currentUser?.fullName || currentUser?.name || job?.employerName || 'Employer';
+      const res = await markPaymentByEmployer({
+        application: app,
+        job,
+        employerId,
+        employerName,
+        paymentMethod: method,
+        paymentAmount: amount
+      });
+      setSuccessMsg(
+        res.isKeypadWorker
+          ? `Paid ₹${res.paymentAmount} (${res.paymentMethod}). Keypad worker SMS sent.`
+          : `Marked ₹${res.paymentAmount} paid by ${res.paymentMethod}. Waiting for worker confirmation.`
+      );
+    } catch (err) {
+      setErrorMsg(err?.message || 'Could not record payment');
+    } finally {
+      setPayingAppId(null);
     }
   };
 
@@ -138,7 +343,10 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
   }, [applicants, selectedApplicantId]);
 
   const requiredWorkers = Number(job?.workersRequired || 1);
-  const acceptedWorkers = applicants.filter((a) => a.status === 'Accepted').length;
+  const acceptedWorkers = applicants.filter((a) => {
+    const st = String(a.status || '').toLowerCase();
+    return st === 'accepted' || st === 'started' || st === 'verified' || st === 'completed';
+  }).length;
   const remainingWorkers = Math.max(0, requiredWorkers - acceptedWorkers);
 
   return (
@@ -237,10 +445,14 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
             const cancelled = Number(st.totalCancelled || 0);
             const noShow = Number(st.totalNoShow || 0);
 
+            const isHighlighted = highlightApplicantId && String(appId) === String(highlightApplicantId);
+
             return (
               <div
                 key={appId}
-                className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-3"
+                className={`bg-white rounded-2xl p-4 border shadow-sm space-y-3 ${
+                  isHighlighted ? 'border-blue-500 ring-2 ring-blue-200' : 'border-slate-200'
+                }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-start gap-2.5 flex-1 min-w-0">
@@ -362,46 +574,280 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
                     <Eye size={14} /> View Profile
                   </button>
 
-                  {app.status !== 'Withdrawn' && (
-                    <>
-                      {app.status === 'Applied' && (
+                  {(() => {
+                    const stLower = String(app.status || '').toLowerCase();
+                    if (stLower === 'withdrawn') return null;
+
+                    if (stLower === 'completed') {
+                      const wageAmt = Number(job?.payment || job?.salary || job?.wagePerWorker || 500);
+                      const pStatus = String(app.paymentStatus || '').toLowerCase();
+                      const isPaidWaiting = pStatus === 'waiting_for_worker_confirmation' || pStatus === 'paid_by_employer';
+                      const isPaymentConfirmed = pStatus === 'payment_confirmed';
+                      const isPaymentDisputed = pStatus === 'payment_disputed';
+                      const selectedMethod = paymentMethodMap[appId] || 'Cash';
+                      const editedAmount = paymentAmountMap[appId] !== undefined ? paymentAmountMap[appId] : String(wageAmt);
+                      const isPaying = payingAppId === appId;
+
+                      return (
+                        <div className="w-full space-y-2.5 pt-1">
+                          <div className="px-3 py-2 bg-emerald-50 border border-emerald-300 text-emerald-900 rounded-xl text-xs font-black flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1">
+                              <CheckCircle2 size={14} className="text-emerald-600" /> ✓ Work Completed
+                            </span>
+                            {app.completedTimeLabel && (
+                              <span className="text-[11px] font-bold text-emerald-700">
+                                at {app.completedTimeLabel}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* 5-Step Timeline */}
+                          <div className="px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-[10px] font-bold text-slate-600 flex flex-wrap items-center gap-1">
+                            <span className="text-emerald-700">✓ Accepted</span>
+                            <span>→</span>
+                            <span className="text-emerald-700">
+                              ✓ Started {app.workStartedTimeLabel ? `(${app.workStartedTimeLabel})` : ''}
+                            </span>
+                            <span>→</span>
+                            <span className="text-emerald-700">
+                              ✓ Completed {app.completedTimeLabel ? `(${app.completedTimeLabel})` : ''}
+                            </span>
+                            <span>→</span>
+                            <span className={isPaidWaiting || isPaymentConfirmed ? 'text-emerald-700' : 'text-slate-400'}>
+                              {isPaidWaiting || isPaymentConfirmed ? '✓ ' : ''}Paid
+                            </span>
+                            <span>→</span>
+                            <span className={isPaymentConfirmed ? 'text-emerald-800 font-black' : 'text-slate-400'}>
+                              {isPaymentConfirmed ? '✓ ' : ''}Confirmed
+                            </span>
+                          </div>
+
+                          {/* Payment Status Badges */}
+                          {isPaidWaiting && (
+                            <div className="p-2.5 bg-amber-50 border border-amber-300 text-amber-900 rounded-xl text-xs font-black space-y-1">
+                              <div>⏳ Waiting for Worker to Confirm Payment (₹{app.paymentAmount} • {app.paymentMethod})</div>
+                              {app.paymentKeypadAutoConfirmed && (
+                                <p className="text-[10px] font-semibold text-amber-800">
+                                  Keypad worker: SMS sent for payment confirmation. In production, SMS reply NO = dispute.
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {isPaymentConfirmed && (
+                            <div className="p-2.5 bg-emerald-100 border border-emerald-300 text-emerald-900 rounded-xl text-xs font-black space-y-0.5">
+                              <div>✓ Worker Confirmed Payment Received (₹{app.paymentAmount} • {app.paymentMethod})</div>
+                              {app.paymentKeypadAutoConfirmed && (
+                                <p className="text-[10px] font-semibold text-emerald-800">
+                                  Keypad worker: SMS sent for payment confirmation. In production, SMS reply NO = dispute.
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {isPaymentDisputed && (
+                            <div className="p-2.5 bg-red-50 border border-red-300 text-red-800 rounded-xl text-xs font-black space-y-1">
+                              <div>⚠️ Payment Dispute - Worker says Not Received</div>
+                              {app.paymentDisputeReason && (
+                                <p className="text-[11px] font-bold text-red-700">
+                                  Reason: {app.paymentDisputeReason}{app.paymentDisputeNote ? ` — ${app.paymentDisputeNote}` : ''}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Employer Payment Box (shown when not yet paid OR when resolving a dispute) */}
+                          {(!pStatus || isPaymentDisputed) && (
+                            <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-2xl space-y-2.5">
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="font-black text-slate-900">
+                                  {isPaymentDisputed ? 'Resolve Payment' : 'Pay Worker'}
+                                </span>
+                                <span className="font-bold text-blue-800">Job Wage: ₹{wageAmt}</span>
+                              </div>
+
+                              <div>
+                                <span className="text-[11px] font-bold text-slate-700 block mb-1">Payment Method:</span>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {PAYMENT_METHODS.map((m) => (
+                                    <button
+                                      key={m}
+                                      type="button"
+                                      onClick={() => setPaymentMethodMap((prev) => ({ ...prev, [appId]: m }))}
+                                      className={`py-1.5 px-2 rounded-lg text-[10px] font-black border transition-all ${
+                                        selectedMethod === m
+                                          ? 'bg-blue-600 text-white border-blue-600'
+                                          : 'bg-white text-slate-700 border-slate-300'
+                                      }`}
+                                    >
+                                      {m.split(' - ')[0]}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div>
+                                <label className="text-[11px] font-bold text-slate-700 block mb-1">Amount Paid (₹):</label>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  value={editedAmount}
+                                  onChange={(e) => setPaymentAmountMap((prev) => ({ ...prev, [appId]: e.target.value }))}
+                                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-black bg-white text-slate-900 outline-none focus:border-blue-600"
+                                />
+                              </div>
+
+                              <button
+                                type="button"
+                                disabled={isPaying}
+                                onClick={() => handleEmployerMarkPaid(app, wageAmt)}
+                                className="w-full py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 shadow-sm"
+                              >
+                                <CreditCard size={14} />
+                                {isPaying
+                                  ? 'Recording...'
+                                  : isPaymentDisputed
+                                  ? `Resolve - Mark as Paid Again (₹${editedAmount || wageAmt})`
+                                  : `I Have Paid ₹${editedAmount || wageAmt}`}
+                              </button>
+                            </div>
+                          )}
+
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenWorkerChat(app)}
+                              className="flex-1 py-2 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1"
+                            >
+                              <MessageSquare size={14} /> Chat with Worker
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (stLower === 'incomplete' || stLower === 'left_early') {
+                      return (
+                        <div className="w-full space-y-2 pt-1">
+                          <div className="px-3 py-2 bg-amber-50 border border-amber-300 text-amber-900 rounded-xl text-xs font-black flex items-center justify-between gap-2">
+                            <span>⚠️ {app.incompleteReason || 'Incomplete / Left Early'}</span>
+                            {app.incompleteTimeLabel && (
+                              <span className="text-[11px] font-bold">{app.incompleteTimeLabel}</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (stLower === 'started' || stLower === 'verified') {
+                      return (
+                        <div className="w-full space-y-2 pt-1">
+                          <div className="px-3 py-2 bg-emerald-50 border border-emerald-300 text-emerald-800 rounded-xl text-xs font-black flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1">
+                              <CheckCircle2 size={14} className="text-emerald-600" /> ✓ Worker Verified - Work Started
+                            </span>
+                            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-600 text-white">
+                              Working Now{app.workStartedTimeLabel ? ` (${app.workStartedTimeLabel})` : ''}
+                            </span>
+                          </div>
+                          {/* Timeline */}
+                          <div className="px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-[10px] font-bold text-slate-600 flex flex-wrap items-center gap-1.5">
+                            <span className="text-emerald-700">✓ Accepted</span>
+                            <span>→</span>
+                            <span className="text-emerald-800 font-black">
+                              ✓ OTP Verified {app.workStartedTimeLabel ? `(${app.workStartedTimeLabel})` : ''}
+                            </span>
+                            <span>→</span>
+                            <span className="text-slate-400">Work Completed</span>
+                          </div>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenWorkerChat(app)}
+                              className="px-3 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1 shadow-sm"
+                            >
+                              <MessageSquare size={14} /> Chat
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isUpdating}
+                              onClick={() => handleOpenCompleteModal(app)}
+                              className="flex-1 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black shadow-sm flex items-center justify-center gap-1"
+                            >
+                              <CheckCircle2 size={14} /> Mark Work Completed
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (stLower === 'accepted') {
+                      return (
+                        <div className="w-full space-y-2 pt-1">
+                          <div className="flex items-center gap-2">
+                            <span className="px-3 py-2 bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-black flex items-center gap-1">
+                              <CheckCircle2 size={14} /> ACCEPTED
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenWorkerChat(app)}
+                              className="flex-1 py-2 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1 shadow-sm"
+                            >
+                              <MessageSquare size={14} /> Chat
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenOtpVerifyModal(app)}
+                            className="w-full py-2.5 px-3 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 shadow-sm"
+                          >
+                            <KeyRound size={14} /> Verify Worker Arrival / Enter OTP
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    if (stLower === 'rejected') {
+                      return (
+                        <span className="px-3 py-2 bg-red-100 text-red-700 border border-red-200 rounded-xl text-xs font-black flex items-center gap-1">
+                          <XCircle size={14} /> REJECTED
+                        </span>
+                      );
+                    }
+
+                    return (
+                      <>
+                        {app.status === 'Applied' && (
+                          <button
+                            type="button"
+                            disabled={isUpdating}
+                            onClick={() => handleStatusChange(app, 'Under Review')}
+                            className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold flex items-center gap-1"
+                          >
+                            <Clock size={14} /> Review
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           disabled={isUpdating}
-                          onClick={() => handleStatusChange(app, 'Under Review')}
-                          className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold flex items-center gap-1"
+                          onClick={() => handleStatusChange(app, 'Accepted')}
+                          className="flex-1 py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm"
                         >
-                          <Clock size={14} /> Review
+                          <CheckCircle2 size={14} /> Accept
                         </button>
-                      )}
 
-                      <button
-                        type="button"
-                        disabled={isUpdating || app.status === 'Accepted'}
-                        onClick={() => handleStatusChange(app, 'Accepted')}
-                        className={`flex-1 py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1 ${
-                          app.status === 'Accepted'
-                            ? 'bg-emerald-200 text-emerald-900 cursor-default'
-                            : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm'
-                        }`}
-                      >
-                        <CheckCircle2 size={14} /> Accept
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={isUpdating || app.status === 'Rejected'}
-                        onClick={() => handleStatusChange(app, 'Rejected')}
-                        className={`flex-1 py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1 ${
-                          app.status === 'Rejected'
-                            ? 'bg-red-200 text-red-900 cursor-default'
-                            : 'bg-red-600 hover:bg-red-700 text-white shadow-sm'
-                        }`}
-                      >
-                        <XCircle size={14} /> Reject
-                      </button>
-                    </>
-                  )}
+                        <button
+                          type="button"
+                          disabled={isUpdating}
+                          onClick={() => handleStatusChange(app, 'Rejected')}
+                          className="flex-1 py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1 bg-red-600 hover:bg-red-700 text-white shadow-sm"
+                        >
+                          <XCircle size={14} /> Reject
+                        </button>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             );
@@ -509,7 +955,14 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
                     <p><span className="font-bold">Skills:</span> {skills}</p>
                     <p><span className="font-bold">Preferred Job Type:</span> {wp.preferred_work_type || wp.preferredJobType || 'Any'}</p>
                     <p><span className="font-bold">Expected Salary:</span> {wp.expectedSalary ? `₹${wp.expectedSalary}` : 'Not specified'}</p>
-                    <p><span className="font-bold">Availability:</span> {wp.availability || 'Immediate'}</p>
+                    <p>
+                      <span className="font-bold">Availability:</span> {formatAvailabilityLabel(wp.availability)}
+                      {job && !doesWorkerMatchJobSchedule(wp.availability, job) && (
+                        <span className="ml-1.5 text-[10px] font-black text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">
+                          Weekend Only (Weekday Mismatch)
+                        </span>
+                      )}
+                    </p>
                   </div>
 
                   {/* EMPLOYER ACTIONS IN POPUP */}
@@ -536,33 +989,51 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
                         </div>
                       )}
 
-                      {selectedApplicant.status === 'Accepted' && (
-                        <div className="grid grid-cols-3 gap-1.5">
+                      {String(selectedApplicant.status || '').toLowerCase() === 'accepted' && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="px-3 py-1.5 bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-black flex items-center gap-1">
+                              <CheckCircle2 size={14} /> ACCEPTED
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedApplicantId(null);
+                                handleOpenWorkerChat(selectedApplicant);
+                              }}
+                              className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-black text-xs flex items-center justify-center gap-1"
+                            >
+                              <MessageSquare size={14} /> Chat
+                            </button>
+                          </div>
                           <button
                             type="button"
-                            disabled={isBusy}
-                            onClick={() => handleStatusChange(selectedApplicant, 'Completed')}
-                            className="py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-black text-[11px]"
+                            onClick={() => {
+                              const target = selectedApplicant;
+                              setSelectedApplicantId(null);
+                              handleOpenOtpVerifyModal(target);
+                            }}
+                            className="w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl font-black text-xs flex items-center justify-center gap-1"
                           >
-                            Mark Completed
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleStatusChange(selectedApplicant, 'No Show')}
-                            className="py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl font-black text-[11px]"
-                          >
-                            Mark No-Show
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleStatusChange(selectedApplicant, 'Cancelled')}
-                            className="py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl font-black text-[11px]"
-                          >
-                            Cancel
+                            <KeyRound size={14} /> Verify Worker Arrival / Enter OTP
                           </button>
                         </div>
+                      )}
+
+                      {(String(selectedApplicant.status || '').toLowerCase() === 'started' ||
+                        String(selectedApplicant.status || '').toLowerCase() === 'verified') && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            const target = selectedApplicant;
+                            setSelectedApplicantId(null);
+                            handleOpenCompleteModal(target);
+                          }}
+                          className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-black text-xs flex items-center justify-center gap-1"
+                        >
+                          <CheckCircle2 size={14} /> Mark Work Completed
+                        </button>
                       )}
 
                       {selectedApplicant.status === 'Completed' && !selectedApplicant.employerRated && (
@@ -614,6 +1085,157 @@ export function JobApplicantsScreen({ jobId, onBack, onApplicantConfirmed }) {
             })()}
           </div>
         </div>
+      )}
+      {/* 4-Box Work-Day OTP Verification Modal (Employer enters OTP told by Worker) */}
+      {otpTargetApp && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmVerifyOtp}
+            className="bg-white rounded-3xl w-full max-w-sm p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <div className="flex items-center gap-2">
+                <KeyRound size={18} className="text-amber-600" />
+                <h3 className="font-black text-base text-slate-900">Verify Worker Arrival</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOtpTargetApp(null)}
+                className="p-1.5 rounded-full bg-slate-100 text-slate-600"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 font-medium text-center">
+              Ask <strong>{otpTargetApp.workerName || 'the worker'}</strong> for their 4-digit Work OTP and enter it below.
+            </p>
+
+            <div className="flex justify-center gap-3" onPaste={handleOtpBoxPaste}>
+              {otpBoxes.map((digit, idx) => (
+                <input
+                  key={idx}
+                  ref={(el) => (otpInputRefs.current[idx] = el)}
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={1}
+                  value={digit}
+                  onChange={(e) => handleOtpBoxInput(idx, e.target.value)}
+                  onKeyDown={(e) => handleOtpBoxKeyDown(idx, e)}
+                  className="w-12 h-14 text-center text-2xl font-black bg-slate-50 text-slate-900 border-2 border-slate-300 focus:border-amber-500 rounded-2xl outline-none transition-all"
+                />
+              ))}
+            </div>
+
+            {otpVerifyError && (
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-xl text-xs font-bold text-center">
+                {otpVerifyError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={verifyingOtp || otpBoxes.join('').length !== 4}
+              className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-black rounded-xl text-sm shadow-md transition-all"
+            >
+              {verifyingOtp ? 'Verifying...' : 'Verify OTP & Start Work'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Stage 2: Work Completed Confirmation Modal */}
+      {completeModalApp && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl w-full max-w-sm p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <h3 className="font-black text-base text-slate-900">Work Completed?</h3>
+              <button
+                type="button"
+                onClick={() => setCompleteModalApp(null)}
+                className="p-1.5 rounded-full bg-slate-100 text-slate-600"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-700 font-medium leading-relaxed">
+              Has <strong>{completeModalApp.workerName || 'the worker'}</strong> completed full work for{' '}
+              <strong>{job?.title || completeModalApp.jobTitle || 'this job'}</strong> today?
+            </p>
+
+            {!showIncompletePicker ? (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={completingWork}
+                  onClick={handleConfirmWorkCompleted}
+                  className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl text-xs shadow-sm"
+                >
+                  {completingWork ? 'Saving...' : 'Yes, Completed'}
+                </button>
+                <button
+                  type="button"
+                  disabled={completingWork}
+                  onClick={() => setCompleteModalApp(null)}
+                  className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded-xl text-xs"
+                >
+                  No, Not Yet
+                </button>
+                <button
+                  type="button"
+                  disabled={completingWork}
+                  onClick={() => setShowIncompletePicker(true)}
+                  className="w-full py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold rounded-xl text-xs"
+                >
+                  Mark as No-Show / Left Early
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2.5 pt-1 border-t border-slate-100">
+                <p className="text-xs font-black text-slate-800">Select Reason:</p>
+                <div className="grid grid-cols-1 gap-1.5">
+                  {['Left Early', 'Did Not Work Properly', 'Other'].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      disabled={completingWork}
+                      onClick={() => handleConfirmIncomplete(r)}
+                      className="w-full py-2.5 px-3 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl text-xs font-black text-left"
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowIncompletePicker(false)}
+                  className="w-full py-2 text-xs font-bold text-slate-500"
+                >
+                  Back
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Payment Modal */}
+      {paymentModalData && (
+        <PaymentModal
+          isOpen={!!paymentModalData}
+          onClose={() => setPaymentModalData(null)}
+          amount={paymentModalData.amount}
+          purpose={paymentModalData.purpose}
+          contextType={paymentModalData.contextType}
+          contextId={paymentModalData.contextId}
+          payeeUserId={paymentModalData.payeeUserId}
+          title={paymentModalData.title}
+          onPaymentSuccess={() => {
+            setPaymentModalData(null);
+            setSuccessMsg('Payment completed successfully!');
+          }}
+        />
       )}
     </div>
   );

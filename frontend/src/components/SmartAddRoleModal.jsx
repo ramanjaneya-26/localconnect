@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { X, Briefcase, Users, MapPin, CheckCircle2, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AVAILABILITY_OPTIONS, normalizeAvailability } from '../utils/availabilityUtils';
 
 const EMPLOYER_WORK_TYPES = [
   'Event Workers',
@@ -84,7 +85,7 @@ export function SmartAddRoleModal({
   const [customSkill, setCustomSkill] = useState('');
   const [preferredJobType, setPreferredJobType] = useState('gig');
   const [expectedSalary, setExpectedSalary] = useState('');
-  const [availability, setAvailability] = useState('Immediate');
+  const [availability, setAvailability] = useState('IMMEDIATE');
 
   // Service Provider-only fields
   const [serviceType, setServiceType] = useState('Electrical Work');
@@ -163,7 +164,7 @@ export function SmartAddRoleModal({
           preferred_work_type: preferredJobType,
           workerType: preferredJobType === 'gig' ? 'gig' : 'part_full_time',
           expectedSalary: expectedSalary.trim(),
-          availability,
+          availability: normalizeAvailability(availability),
           preferredLocation: defaultLocation
         });
       } else if (targetRole === 'SERVICE_PROVIDER') {
@@ -484,10 +485,9 @@ export function SmartAddRoleModal({
                     onChange={(e) => setAvailability(e.target.value)}
                     className="w-full px-2.5 py-2 rounded-xl border border-slate-200 bg-slate-50 outline-none"
                   >
-                    <option value="Immediate">Immediate</option>
-                    <option value="Weekends Only">Weekends Only</option>
-                    <option value="Full Week">Full Week</option>
-                    <option value="Flexible">Flexible</option>
+                    {AVAILABILITY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                 </div>
               </div>
