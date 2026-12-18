@@ -13,9 +13,7 @@ export const SUPPORTED_LANGUAGES = [
 
 export function LanguageProvider({ children }) {
   // Check 'appLanguage' first as requested, fallback to 'localconnect_lang' or 'kn'
-  const [currentLang, setCurrentLang] = useState(() => {
-    return localStorage.getItem('appLanguage') || localStorage.getItem('localconnect_lang') || 'kn';
-  });
+const [currentLang, setCurrentLang] = useState(null);
   const [voiceEnabled, setVoiceEnabledState] = useState(() => {
     return localStorage.getItem('localconnect_voice_enabled') === 'true';
   });
@@ -32,15 +30,14 @@ export function LanguageProvider({ children }) {
 
   const setLanguage = (langCode) => {
     if (!langCode) return;
-    localStorage.setItem('appLanguage', langCode);
-    localStorage.setItem('localconnect_lang', langCode);
+   setCurrentLang(langCode);
+document.documentElement.lang = langCode;
     setCurrentLang(langCode);
     document.documentElement.lang = langCode;
   };
 
   useEffect(() => {
-    localStorage.setItem('appLanguage', currentLang);
-    localStorage.setItem('localconnect_lang', currentLang);
+   setCurrentLang(lang);
     document.documentElement.lang = currentLang;
   }, [currentLang]);
 
