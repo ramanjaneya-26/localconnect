@@ -13,7 +13,9 @@ export const SUPPORTED_LANGUAGES = [
 
 export function LanguageProvider({ children }) {
   // Check 'appLanguage' first as requested, fallback to 'localconnect_lang' or 'kn'
-const [currentLang, setCurrentLang] = useState(null);
+  const [currentLang, setCurrentLang] = useState(() => {
+    return localStorage.getItem('appLanguage') || localStorage.getItem('localconnect_lang') || 'kn';
+  });
   const [voiceEnabled, setVoiceEnabledState] = useState(() => {
     return localStorage.getItem('localconnect_voice_enabled') === 'true';
   });
@@ -30,15 +32,17 @@ const [currentLang, setCurrentLang] = useState(null);
 
   const setLanguage = (langCode) => {
     if (!langCode) return;
-   setCurrentLang(langCode);
-document.documentElement.lang = langCode;
+    localStorage.setItem('appLanguage', langCode);
+    localStorage.setItem('localconnect_lang', langCode);
     setCurrentLang(langCode);
     document.documentElement.lang = langCode;
   };
 
   useEffect(() => {
-   setCurrentLang(lang);
-    document.documentElement.lang = currentLang;
+    const active = currentLang || 'kn';
+    localStorage.setItem('appLanguage', active);
+    localStorage.setItem('localconnect_lang', active);
+    document.documentElement.lang = active;
   }, [currentLang]);
 
   // Nested translation helper: t('worker.dashboardTitle')
