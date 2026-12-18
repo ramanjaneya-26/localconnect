@@ -129,6 +129,41 @@ export async function markAllNotificationsRead(userId) {
   );
 }
 
+export function isChatMessageNotification(n) {
+  const tp = String(n?.type || '').toLowerCase();
+  if (tp.includes('message') || tp.includes('chat')) return true;
+  if ((tp === '' || tp === 'general') && Boolean(n?.chatId)) return true;
+  return false;
+}
+
+export async function markMessageNotificationsRead(userId) {
+  if (!userId) return;
+  const q = query(
+    collection(db, 'Notifications'),
+    where('toUserId', '==', String(userId)),
+    where('read', '==', false)
+  );
+  const snap = await getDocs(q);
+  const msgDocs = snap.docs.filter((d) => isChatMessageNotification(d.data() || {}));
+  await Promise.all(
+    msgDocs.map((d) => updateDoc(doc(db, 'Notifications', d.id), { read: true, isRead: true }))
+  );
+}
+
+export async function markActivityNotificationsRead(userId) {
+  if (!userId) return;
+  const q = query(
+    collection(db, 'Notifications'),
+    where('toUserId', '==', String(userId)),
+    where('read', '==', false)
+  );
+  const snap = await getDocs(q);
+  const activityDocs = snap.docs.filter((d) => !isChatMessageNotification(d.data() || {}));
+  await Promise.all(
+    activityDocs.map((d) => updateDoc(doc(db, 'Notifications', d.id), { read: true, isRead: true }))
+  );
+}
+
 // ============================================================
 // PROFILES: users, WorkerProfiles, EmployerProfiles, ServiceProviderProfiles
 // ============================================================
@@ -358,6 +393,21 @@ export function normalizeJobCounts(job) {
     )
   );
   return { requiredWorkers, acceptedCount };
+}
+
+export function isRecruitmentJob(job) {
+  const t = String(job?.type || job?.jobType || job?.workType || job?.employmentType || '')
+    .toLowerCase()
+    .trim();
+  if (!t) return false;
+  if (t === 'gig' || t === 'gig_work') return false;
+  return (
+    t.includes('part') ||
+    t.includes('full') ||
+    t === 'parttime' ||
+    t === 'fulltime' ||
+    t === 'part_full_time'
+  );
 }
 
 export function isJobFilled(job) {
@@ -777,10 +827,23 @@ export async function incrementWorkerStat(userId, field, delta = 1) {
   }
 }
 
-export async function rateWorkerByEmployer({ application, employerId, employerName = 'Employer', rating, comment = '' }) {
+export async function rateWorkerByEmployer({
+  application,
+  employerId,
+  employerName = 'Employer',
+  rating,
+  performance = null,
+  behaviour = null,
+  workQuality = null,
+  comment = ''
+}) {
   const workerId = String(application.workerId || '');
   const appId = String(application.applicationId || application.id || '');
-  const numericRating = Math.min(5, Math.max(1, Number(rating || 5)));
+  const computedAvg =
+    performance && behaviour && workQuality
+      ? Math.round(((Number(performance) + Number(behaviour) + Number(workQuality)) / 3) * 10) / 10
+      : Number(rating || 5);
+  const numericRating = Math.min(5, Math.max(1, computedAvg));
   if (!workerId || !appId) throw new Error('Worker and application are required');
 
   const current = await getWorkerStats(workerId);
@@ -814,6 +877,25 @@ export async function rateWorkerByEmployer({ application, employerId, employerNa
     rating: numericRating,
     comment
   }).catch(() => { });
+
+  // Clear any unread rate_worker Activity notifications for this application
+  if (employerId) {
+    try {
+      const nq = query(
+        collection(db, 'Notifications'),
+        where('toUserId', '==', String(employerId)),
+        where('read', '==', false)
+      );
+      const nSnap = await getDocs(nq);
+      const rateDocs = nSnap.docs.filter((d) => {
+        const nd = d.data() || {};
+        return String(nd.type || '').toLowerCase() === 'rate_worker' && String(nd.applicationId || '') === appId;
+      });
+      await Promise.all(
+        rateDocs.map((d) => updateDoc(doc(db, 'Notifications', d.id), { read: true, isRead: true }))
+      );
+    } catch {}
+  }
 
   return { ratingAvg: nextAvg, ratingCount: nextCount };
 }
@@ -936,20 +1018,21 @@ export async function updateApplicationStatus({ application, newStatus, employer
   }
   if (prevStatus === newStatus) return;
 
-  // Enforce rule: Employer CANNOT mark Completed before OTP verification
-  const isOtpVerified =
-    prevLower === 'started' ||
-    prevLower === 'verified' ||
-    application.otpStatus === 'verified';
-  if (nextLower === 'completed' && !isOtpVerified) {
-    throw new Error('First verify OTP to start work.');
-  }
-
   const jobPostId = String(application.jobPostId);
   const jobRef = doc(db, 'JobPosts', jobPostId);
   const jobSnap = await getDoc(jobRef).catch(() => null);
   const currentJob = jobSnap?.exists() ? jobSnap.data() : {};
   const { requiredWorkers, acceptedCount } = normalizeJobCounts(currentJob);
+  const isRecruitment = isRecruitmentJob(currentJob) || isRecruitmentJob(application);
+
+  // Enforce rule: Employer CANNOT mark Completed before OTP verification (for Gig jobs only)
+  const isOtpVerified =
+    prevLower === 'started' ||
+    prevLower === 'verified' ||
+    application.otpStatus === 'verified';
+  if (nextLower === 'completed' && !isRecruitment && !isOtpVerified) {
+    throw new Error('First verify OTP to start work.');
+  }
 
   if (newStatus === 'Accepted' && prevStatus !== 'Accepted') {
     if (acceptedCount >= requiredWorkers) {
@@ -962,6 +1045,12 @@ export async function updateApplicationStatus({ application, newStatus, employer
     await incrementWorkerStat(application.workerId, 'totalAccepted', 1);
   } else if (newStatus === 'Rejected' && prevStatus !== 'Rejected') {
     await incrementWorkerStat(application.workerId, 'totalRejected', 1);
+  } else if (newStatus === 'Hired' && prevStatus !== 'Hired') {
+    await updateDoc(jobRef, {
+      status: 'COMPLETED',
+      hiredAt: nowIso,
+      updatedAt: serverTimestamp()
+    }).catch(() => {});
   } else if (newStatus === 'Completed' && prevStatus !== 'Completed') {
     await incrementWorkerStat(application.workerId, 'totalCompleted', 1);
     if (application.workerId) {
@@ -989,6 +1078,12 @@ export async function updateApplicationStatus({ application, newStatus, employer
   const completedTimeLabel = new Date(nowIso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   await updateDoc(doc(db, 'JobApplications', applicationId), {
     status: newStatus,
+    ...(nextLower === 'hired'
+      ? {
+        hiredAt: nowIso,
+        otpStatus: 'not_required'
+      }
+      : {}),
     ...(nextLower === 'completed'
       ? {
         completedAt: nowIso,
@@ -1048,8 +1143,19 @@ export async function updateApplicationStatus({ application, newStatus, employer
         job: currentJob,
         threadId: thread?.threadId || thread?.id || buildChatThreadId(jobPostId, resolvedEmpId, resolvedWorkerId)
       }).catch(() => {});
-      await ensureWorkDayOtpForApplication(enrichedApp, currentJob, thread?.threadId || thread?.id).catch(() => {});
     }
+  } else if (newStatus === 'Hired' && prevStatus !== 'Hired') {
+    await updateDoc(jobRef, {
+      status: 'COMPLETED',
+      hiredAt: nowIso,
+      updatedAt: serverTimestamp()
+    }).catch(() => {});
+  } else if (newStatus === 'Completed' && prevStatus !== 'Completed') {
+    await updateDoc(jobRef, {
+      status: 'COMPLETED',
+      completedAt: nowIso,
+      updatedAt: serverTimestamp()
+    }).catch(() => {});
   } else if (prevStatus === 'Accepted' && newStatus !== 'Accepted' && newStatus !== 'Completed') {
     const nextAccepted = Math.max(0, acceptedCount - 1);
     await updateDoc(jobRef, {
@@ -1066,6 +1172,12 @@ export async function updateApplicationStatus({ application, newStatus, employer
     await incrementWorkerStat(application.workerId, 'totalAccepted', 1);
   } else if (newStatus === 'Rejected' && prevStatus !== 'Rejected') {
     await incrementWorkerStat(application.workerId, 'totalRejected', 1);
+  } else if (newStatus === 'Hired' && prevStatus !== 'Hired') {
+    await updateDoc(jobRef, {
+      status: 'COMPLETED',
+      hiredAt: nowIso,
+      updatedAt: serverTimestamp()
+    }).catch(() => {});
   } else if (newStatus === 'Completed' && prevStatus !== 'Completed') {
     await incrementWorkerStat(application.workerId, 'totalCompleted', 1);
     if (application.workerId) {
@@ -1089,20 +1201,48 @@ export async function updateApplicationStatus({ application, newStatus, employer
     await incrementWorkerStat(application.workerId, 'totalCancelled', 1);
   }
 
-  if (newStatus === 'Accepted' || newStatus === 'Rejected') {
+  if (newStatus === 'Accepted' || newStatus === 'Rejected' || newStatus === 'Hired' || newStatus === 'Not Selected') {
+    const notifType =
+      newStatus === 'Hired'
+        ? 'application_hired'
+        : newStatus === 'Accepted'
+        ? 'application_accepted'
+        : 'application_rejected';
+    const jobTitleText = application.jobTitle || currentJob?.title || 'Job';
+    const notifMessage =
+      newStatus === 'Hired'
+        ? `Hired for ${jobTitleText}`
+        : newStatus === 'Accepted'
+        ? `Your application for "${jobTitleText}" was Accepted!`
+        : newStatus === 'Not Selected'
+        ? `Not Selected for "${jobTitleText}".`
+        : `Your application for "${jobTitleText}" was Rejected.`;
     await createNotification({
       toUserId: application.workerId,
       fromUserId: employerId || application.employerId,
       senderId: employerId || application.employerId,
-      type: newStatus === 'Accepted' ? 'application_accepted' : 'application_rejected',
-      message:
-        newStatus === 'Accepted'
-          ? `Your application for "${application.jobTitle || currentJob?.title || 'Job'}" was Accepted!`
-          : `Your application for "${application.jobTitle || currentJob?.title || 'Job'}" was Rejected.`,
+      type: notifType,
+      message: notifMessage,
       relatedId: jobPostId,
       jobId: jobPostId,
       applicationId
     });
+    if (newStatus === 'Hired' && !application.employerRated) {
+      const resolvedEmpId = String(employerId || application.employerId || currentJob?.employerId || '');
+      const wName = application.workerName || 'Worker';
+      if (resolvedEmpId) {
+        await createNotification({
+          toUserId: resolvedEmpId,
+          fromUserId: application.workerId || resolvedEmpId,
+          senderId: application.workerId || resolvedEmpId,
+          type: 'rate_worker',
+          message: `Hired ${wName} for ${jobTitleText} - Please rate ${wName}`,
+          jobId: jobPostId,
+          applicationId,
+          relatedId: jobPostId
+        }).catch(() => {});
+      }
+    }
   } else if (newStatus === 'Completed') {
     const resolvedEmpId = String(employerId || application.employerId || currentJob?.employerId || '');
     const resolvedEmpName = employerName || currentJob?.employerName || currentJob?.organisationName || 'Employer';
@@ -1749,10 +1889,15 @@ export async function ensureWorkRemindersForApplication({ application, job = nul
   }).catch(() => {});
 }
 
-export async function ensureWorkDayOtpForApplication(application, job = null, threadId = null) {
+export async function ensureWorkDayOtpForApplication(application, job = null, threadId = null, { forceGenerate = false } = {}) {
   if (!application) return null;
   const appId = String(application.applicationId || application.id || '');
   if (!appId) return null;
+
+  // Part-time / Full-time recruitment jobs NEVER use OTP
+  if (isRecruitmentJob(job) || isRecruitmentJob(application)) {
+    return application;
+  }
 
   const stLower = String(application.status || '').toLowerCase();
   if (stLower !== 'accepted') return application;
@@ -1760,14 +1905,12 @@ export async function ensureWorkDayOtpForApplication(application, job = null, th
     return application;
   }
 
-  const workDate = resolveApplicationWorkDate(application, job);
-  const todayYmd = getLocalTodayYmd();
-
-  // Only active on workDate (12:00 AM onwards on workDate)
-  if (todayYmd !== workDate) {
+  // OTP is ONLY generated when employer clicks "Verify Worker Arrival / Enter OTP"
+  if (!forceGenerate && !application.otp) {
     return application;
   }
 
+  const workDate = resolveApplicationWorkDate(application, job);
   let otp = application.otp;
   const nowIso = new Date().toISOString();
   const patch = {};
@@ -1801,28 +1944,19 @@ export async function ensureWorkDayOtpForApplication(application, job = null, th
     patch.otpStatus = 'active';
   }
 
-  const resolvedThreadId =
-    threadId ||
-    buildChatThreadId(application.jobPostId || job?.id, application.employerId || job?.employerId, application.workerId);
-
-  if (!application.otpPostedToChat && resolvedThreadId) {
-    patch.otpPostedToChat = true;
-    const msgId = makeId('msg');
-    await setDoc(doc(db, 'ChatThreads', resolvedThreadId, 'messages', msgId), {
-      id: msgId,
-      threadId: resolvedThreadId,
-      senderId: 'system',
-      senderName: 'LocalConnect OTP',
-      text: `🔐 Work-Day OTP generated for ${job?.title || application.jobTitle || 'today\'s job'}.`,
-      isSystem: true,
-      isOtpCard: true,
-      otp,
-      jobTitle: job?.title || application.jobTitle || 'Job',
-      employerPhone: job?.employerPhone || application.employerPhone || '',
-      workerId: String(application.workerId || ''),
-      employerId: String(application.employerId || job?.employerId || ''),
-      timestamp: nowIso,
-      createdAt: serverTimestamp()
+  if (!application.otpNotifSent && application.workerId && otp) {
+    patch.otpNotifSent = true;
+    const jobTitle = job?.title || application.jobTitle || 'Job';
+    const empName = job?.employerName || application.employerName || 'Employer';
+    await createNotification({
+      toUserId: application.workerId,
+      fromUserId: application.employerId || job?.employerId || null,
+      senderId: application.employerId || job?.employerId || null,
+      type: 'work_otp',
+      message: `Your Work OTP for ${jobTitle} is ${otp} - Share it with ${empName} to start work`,
+      jobId: application.jobPostId || job?.id || null,
+      applicationId: appId,
+      relatedId: application.jobPostId || job?.id || appId
     }).catch(() => {});
   }
 
@@ -1852,9 +1986,8 @@ export async function getApplicationForChatThread(thread) {
 
   const tid = thread.threadId || thread.id;
   await ensureWorkRemindersForApplication({ application: appDoc, job: jobData, threadId: tid }).catch(() => {});
-  const updatedApp = await ensureWorkDayOtpForApplication(appDoc, jobData, tid).catch(() => appDoc);
   return {
-    application: updatedApp || appDoc,
+    application: appDoc,
     job: jobData
   };
 }
@@ -1885,8 +2018,8 @@ export async function verifyWorkDayOtp({ applicationId, enteredOtp, employerId }
     : null;
   const jobData = jobSnap?.exists() ? { id: jobSnap.id, ...jobSnap.data() } : null;
 
-  // Ensure OTP is generated for today if workDate === today
-  const ensured = await ensureWorkDayOtpForApplication(app, jobData);
+  // Ensure OTP is generated if employer clicked Verify Worker Arrival
+  const ensured = await ensureWorkDayOtpForApplication(app, jobData, null, { forceGenerate: true });
   const activeOtp = String(ensured?.otp || app.otp || '').trim();
   if (!activeOtp) {
     throw new Error('OTP is only active on the scheduled work date.');
@@ -1903,6 +2036,7 @@ export async function verifyWorkDayOtp({ applicationId, enteredOtp, employerId }
     await updateDoc(appRef, {
       status: 'started',
       otpStatus: 'verified',
+      otp: null,
       workStartedAt: nowIso,
       workStartedTimeLabel: timeLabel,
       otpFailedAttempts: 0,
@@ -2101,35 +2235,75 @@ export async function sendThreadMessage({ threadId, senderId, senderName, text }
     timestamp: nowIso,
     createdAt: serverTimestamp()
   });
+  const threadSnapBefore = await getDoc(doc(db, 'ChatThreads', tid)).catch(() => null);
+  const tDataBefore = threadSnapBefore?.exists() ? threadSnapBefore.data() : null;
+  const otherUid = tDataBefore
+    ? String(tDataBefore.employerId) === String(senderId)
+      ? String(tDataBefore.workerId || '')
+      : String(tDataBefore.employerId || '')
+    : '';
+
   await updateDoc(doc(db, 'ChatThreads', tid), {
     lastMessage: cleanText,
     lastMessageAt: nowIso,
+    lastSenderId: String(senderId),
+    ...(otherUid ? { unreadFor: [otherUid] } : {}),
+    seenAt: null,
     updatedAt: serverTimestamp()
   });
 
   // Notify the other participant with deep-link chatId
   try {
-    const threadSnap = await getDoc(doc(db, 'ChatThreads', tid));
-    if (threadSnap.exists()) {
-      const tData = threadSnap.data();
-      const otherUserId =
-        String(tData.employerId) === String(senderId) ? tData.workerId : tData.employerId;
-      if (otherUserId) {
-        await createNotification({
-          toUserId: otherUserId,
-          fromUserId: senderId,
-          senderId,
-          type: 'new_message',
-          message: `${senderName || 'User'}: ${cleanText}`,
-          chatId: tid,
-          jobId: tData.jobId || null,
-          relatedId: tid
-        });
-      }
+    if (tDataBefore && otherUid) {
+      await createNotification({
+        toUserId: otherUid,
+        fromUserId: senderId,
+        senderId,
+        type: 'new_message',
+        message: `${senderName || 'User'}: ${cleanText}`,
+        chatId: tid,
+        jobId: tDataBefore.jobId || null,
+        relatedId: tid
+      });
     }
   } catch (err) {
     console.warn('Message notification warning:', err?.message || err);
   }
+}
+
+export async function markThreadAsRead(threadId, userId) {
+  if (!threadId || !userId) return;
+  const tid = String(threadId);
+  const uid = String(userId);
+  try {
+    const snap = await getDoc(doc(db, 'ChatThreads', tid));
+    if (snap.exists()) {
+      const data = snap.data() || {};
+      const prevUnread = Array.isArray(data.unreadFor) ? data.unreadFor.map(String) : [];
+      if (prevUnread.includes(uid) || !data.seenAt) {
+        await updateDoc(doc(db, 'ChatThreads', tid), {
+          unreadFor: prevUnread.filter((id) => id !== uid),
+          seenAt: new Date().toISOString(),
+          updatedAt: serverTimestamp()
+        }).catch(() => {});
+      }
+    }
+  } catch {}
+  try {
+    const q = query(
+      collection(db, 'Notifications'),
+      where('toUserId', '==', uid),
+      where('read', '==', false)
+    );
+    const nSnap = await getDocs(q);
+    const matching = nSnap.docs.filter((d) => {
+      const n = d.data() || {};
+      return isChatMessageNotification(n) && (String(n.chatId || '') === tid || String(n.relatedId || '') === tid);
+    });
+    await Promise.all(
+      matching.map((d) => updateDoc(doc(db, 'Notifications', d.id), { read: true, isRead: true }))
+    );
+  } catch {}
 }
 
 function extractQuotedJobTitle(message) {
@@ -2146,8 +2320,8 @@ export async function resolveNotificationDeepLink(notification, currentUserId) {
   const message = String(notification?.message || '');
   let jobId = notification?.jobId || (rawType.includes('message') ? null : notification?.relatedId) || null;
 
-  // 1. Chat notification
-  if (rawType === 'new_message' || notification?.chatId) {
+  // 1. Chat notification (ONLY actual chat messages, never job/OTP/payment notifications)
+  if (isChatMessageNotification(notification)) {
     const chatId = notification?.chatId || notification?.relatedId || null;
     if (chatId) {
       const threadSnap = await getDoc(doc(db, 'ChatThreads', String(chatId))).catch(() => null);
@@ -2205,6 +2379,17 @@ export async function resolveNotificationDeepLink(notification, currentUserId) {
   }
 
   // 3. Route based on notification type
+  if (rawType === 'rate_worker') {
+    if (jobExists && jobId) {
+      return {
+        kind: 'employer_rate_worker',
+        jobId: String(jobId),
+        applicationId: notification?.applicationId || null
+      };
+    }
+    return { kind: 'employer_home', notFound: true };
+  }
+
   const isEmployerNewApp =
     rawType === 'new_application' || rawType === 'job_application';
   if (isEmployerNewApp) {
@@ -2221,8 +2406,14 @@ export async function resolveNotificationDeepLink(notification, currentUserId) {
   const isWorkerAppOrJob =
     rawType === 'application_accepted' ||
     rawType === 'application_rejected' ||
+    rawType === 'application_hired' ||
     rawType === 'job_completed' ||
     rawType === 'job_posted' ||
+    rawType === 'work_otp' ||
+    rawType === 'work_started' ||
+    rawType === 'work_reminder' ||
+    rawType.includes('payment') ||
+    rawType.includes('work') ||
     rawType.includes('application') ||
     rawType.includes('job');
 

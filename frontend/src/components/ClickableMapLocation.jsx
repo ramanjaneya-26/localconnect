@@ -1,5 +1,5 @@
 import React from 'react';
-import { ExternalLink, Navigation } from 'lucide-react';
+import { Navigation } from 'lucide-react';
 import {
   openGoogleMapsAtCoords,
   openGoogleMapsDirections,
@@ -55,11 +55,7 @@ export function ClickableMapLocation({
       } ${className}`}
     >
       <span className="shrink-0">📍</span>
-      <span className={truncate ? 'truncate' : ''}>{display || 'View Pin on Maps'}</span>
-      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-500 opacity-80 group-hover:opacity-100 transition-opacity shrink-0">
-        <ExternalLink size={10} />
-        <span>Open in Maps</span>
-      </span>
+      <span className={truncate ? 'truncate' : ''}>{display || 'Bengaluru'}</span>
     </span>
   );
 }

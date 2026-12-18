@@ -6,7 +6,7 @@ import { api } from '../../services/api';
 import { subscribeWorkerApplications, getWorkerProfile } from '../../services/firestoreService';
 import { MeetingOtpModal } from '../../components/MeetingOtpModal';
 import { ClickableMapLocation } from '../../components/ClickableMapLocation';
-import { formatTime12h } from '../../utils/timeFormat';
+import { formatTime12h, formatTimeRange12h } from '../../utils/timeFormat';
 import {
   normalizeAvailability,
   doesJobMatchWorkerAvailability,
@@ -20,6 +20,8 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
   const [nearbyJobs, setNearbyJobs] = useState([]);
   const [myJobsData, setMyJobsData] = useState(null);
   const [paidApps, setPaidApps] = useState([]);
+  const [workerCompletedCount, setWorkerCompletedCount] = useState(0);
+  const [workerAcceptedCount, setWorkerAcceptedCount] = useState(0);
   const [showEarningsList, setShowEarningsList] = useState(false);
   const [availability, setAvailability] = useState('AVAILABLE');
   const [workerScheduleAvailability, setWorkerScheduleAvailability] = useState(() =>
@@ -30,6 +32,7 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
   const [applyingJobId, setApplyingJobId] = useState(null);
   const [otpModalData, setOtpModalData] = useState(null);
   const [selectedJob, setSelectedJob] = useState(null);
+  const [isDetailOpen, setIsDetailOpen] = useState(false);
   const listScrollRef = useRef(null);
   const savedScrollTopRef = useRef(0);
 
@@ -37,10 +40,12 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
     if (listScrollRef.current) {
       savedScrollTopRef.current = listScrollRef.current.scrollTop;
     }
-    setSelectedJob(job);
+    setSelectedJob(job || null);
+    setIsDetailOpen(true);
   };
 
   const closeJobDetail = () => {
+    setIsDetailOpen(false);
     setSelectedJob(null);
     requestAnimationFrame(() => {
       if (listScrollRef.current) {
@@ -51,14 +56,14 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
 
   useEffect(() => {
     const handleAndroidBack = (e) => {
-      if (selectedJob) {
+      if (isDetailOpen || selectedJob) {
         e.preventDefault();
         closeJobDetail();
       }
     };
     window.addEventListener('localconnect:android-back', handleAndroidBack);
     return () => window.removeEventListener('localconnect:android-back', handleAndroidBack);
-  }, [selectedJob]);
+  }, [isDetailOpen, selectedJob]);
 
   useEffect(() => {
     loadWorkerDashboard();
@@ -72,10 +77,22 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
       })
       .catch(() => {});
     const unsub = subscribeWorkerApplications(wid, (apps) => {
-      const confirmed = (apps || []).filter(
+      const list = apps || [];
+      const confirmed = list.filter(
         (a) => String(a.paymentStatus || '').toLowerCase() === 'payment_confirmed'
       );
       setPaidApps(confirmed);
+      const completed = list.filter((a) => {
+        const st = String(a?.status || '').toLowerCase();
+        const pSt = String(a?.paymentStatus || '').toLowerCase();
+        return st === 'completed' || st === 'hired' || pSt === 'payment_confirmed';
+      }).length;
+      const accepted = list.filter((a) => {
+        const st = String(a?.status || '').toLowerCase();
+        return ['accepted', 'started', 'verified', 'completed', 'hired'].includes(st);
+      }).length;
+      setWorkerCompletedCount(completed);
+      setWorkerAcceptedCount(accepted);
     });
     return () => unsub();
   }, [currentUser]);
@@ -136,8 +153,49 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
     ['CONFIRMED', 'AWAITING_MEETING_VERIFICATION'].includes(j.status)
   );
 
-  if (selectedJob) {
-    const empPhone = selectedJob.employerPhone || selectedJob.phone || '9876543210';
+  if (isDetailOpen || selectedJob) {
+    if (!selectedJob || typeof selectedJob !== 'object') {
+      return (
+        <div className="flex-1 flex flex-col bg-slate-50 h-full overflow-hidden">
+          <div className="bg-white border-b border-slate-200 px-4 py-3 flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={closeJobDetail}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-900 rounded-xl text-xs font-black"
+            >
+              <ArrowLeft size={15} /> Back
+            </button>
+            <span className="text-xs font-bold text-slate-500 truncate">Work Details</span>
+          </div>
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm text-center space-y-2 max-w-xs w-full">
+              <AlertCircle size={28} className="mx-auto text-slate-400" />
+              <p className="text-sm font-black text-slate-800">Job details not available</p>
+              <button
+                type="button"
+                onClick={closeJobDetail}
+                className="mt-2 px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-black"
+              >
+                Go Back
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const empName = selectedJob?.employerName || selectedJob?.companyName || 'Not provided';
+    const empPhone = selectedJob?.employerPhone || selectedJob?.phone || '';
+    const payValue = selectedJob?.wagePerWorker ?? selectedJob?.wage ?? selectedJob?.salary ?? selectedJob?.pay;
+    const payDisplay =
+      payValue !== null && payValue !== undefined && payValue !== ''
+        ? `₹${payValue}/${selectedJob?.salaryType || 'day'}`
+        : 'Not provided';
+    const jobLocation = selectedJob?.workplaceAddress || selectedJob?.location || selectedJob?.area || '';
+    const jobDate = selectedJob?.workDate || selectedJob?.date || 'Not provided';
+    const jobDescription = selectedJob?.description || 'Not provided';
+    const jobTimings = formatTimeRange12h(selectedJob?.startTime || selectedJob?.timings || '') || 'Flexible';
+
     return (
       <div className="flex-1 flex flex-col bg-slate-50 h-full overflow-hidden">
         <div className="bg-white border-b border-slate-200 px-4 py-3 flex items-center gap-3 shrink-0">
@@ -155,7 +213,7 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
           <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-3">
             <div className="flex items-start gap-3">
               <div className="w-14 h-14 rounded-2xl bg-emerald-100 text-emerald-800 font-black text-lg flex items-center justify-center shrink-0">
-                {String(selectedJob.employerName || 'E').trim().charAt(0).toUpperCase()}
+                {String(empName || 'E').trim().charAt(0).toUpperCase() || 'E'}
               </div>
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -163,23 +221,30 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
                     Actively Hiring
                   </span>
                   <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 text-[10px] font-bold">
-                    {selectedJob.workCategory || 'Gig / Daily'}
+                    {(() => {
+                      const wt = String(selectedJob?.workType || selectedJob?.jobType || '').toLowerCase();
+                      if (wt === 'full_time' || wt === 'fulltime') return 'Full Time';
+                      if (wt === 'part_time' || wt === 'parttime') return 'Part Time';
+                      if (wt === 'part_full_time' || wt === 'part_full') return 'Part / Full Time';
+                      if (wt === 'gig' || wt === 'gig_work') return 'Gig Work';
+                      return selectedJob?.workCategory || 'Gig / Daily';
+                    })()}
                   </span>
                 </div>
-                <h2 className="text-base font-black text-slate-900 mt-1">{selectedJob.title}</h2>
-                <p className="text-xs font-bold text-slate-600">{selectedJob.employerName}</p>
+                <h2 className="text-base font-black text-slate-900 mt-1">{selectedJob?.title || 'Not provided'}</h2>
+                <p className="text-xs font-bold text-slate-600">{empName}</p>
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-slate-100 text-xs">
               <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">
                 <span className="text-[10px] font-bold text-emerald-700 block">Wage</span>
-                <span className="font-black text-sm text-emerald-900">₹{selectedJob.wagePerWorker}/day</span>
+                <span className="font-black text-sm text-emerald-900">{payDisplay}</span>
               </div>
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
                 <span className="text-[10px] font-bold text-slate-500 block">Workers Needed</span>
                 <span className="font-black text-sm text-slate-900">
-                  {selectedJob.requiredWorkers} ({selectedJob.remainingWorkers} left)
+                  {selectedJob?.requiredWorkers ?? '-'} ({selectedJob?.remainingWorkers ?? '-'} left)
                 </span>
               </div>
             </div>
@@ -190,50 +255,50 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
               <span className="text-[10px] font-black uppercase text-slate-400 block">Area &amp; Full Address</span>
               <div className="font-bold text-slate-800 mt-0.5">
                 <ClickableMapLocation
-                  location={selectedJob.workplaceAddress || selectedJob.location || ''}
-                  fallback="Bengaluru"
+                  location={jobLocation}
+                  latitude={selectedJob?.latitude ?? selectedJob?.lat}
+                  longitude={selectedJob?.longitude ?? selectedJob?.lng}
+                  fallback="Not provided"
                 />
               </div>
             </div>
             <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100">
               <div>
                 <span className="text-[10px] font-black uppercase text-slate-400 block">Timings</span>
-                <span className="font-bold text-slate-800">{formatTimeRange12h(selectedJob.startTime) || 'Flexible'}</span>
+                <span className="font-bold text-slate-800">{jobTimings}</span>
               </div>
               <div>
                 <span className="text-[10px] font-black uppercase text-slate-400 block">Start Date</span>
-                <span className="font-bold text-slate-800">{selectedJob.workDate || 'Immediate'}</span>
+                <span className="font-bold text-slate-800">{jobDate}</span>
               </div>
             </div>
-            <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-              <div>
-                <span className="text-[10px] font-black uppercase text-slate-400 block">Phone</span>
-                <span className="font-black text-slate-900">{empPhone}</span>
-              </div>
-              <a
-                href={`tel:${empPhone}`}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 text-blue-700 border border-blue-200 font-black text-xs"
-              >
-                <Phone size={13} /> Call
-              </a>
+            <div className="pt-2 border-t border-slate-100">
+              <span className="text-[10px] font-black uppercase text-slate-400 block">Phone</span>
+              <span className="font-black text-slate-900">{empPhone || 'Not provided'}</span>
             </div>
           </div>
 
           <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-1.5">
             <span className="text-[10px] font-black uppercase text-slate-400 block">Work Description</span>
             <p className="text-xs text-slate-700 leading-relaxed font-medium">
-              {selectedJob.description || 'Direct local work opportunity.'}
+              {jobDescription}
             </p>
           </div>
         </div>
 
         <div className="bg-white border-t border-slate-200 p-3 grid grid-cols-3 gap-2 shrink-0">
-          <a
-            href={`tel:${empPhone}`}
-            className="py-2.5 px-2 rounded-xl bg-blue-50 text-blue-800 border border-blue-200 font-black text-xs flex items-center justify-center gap-1"
-          >
-            <Phone size={14} /> Call
-          </a>
+          {empPhone ? (
+            <a
+              href={`tel:${empPhone}`}
+              className="py-2.5 px-2 rounded-xl bg-blue-50 text-blue-800 border border-blue-200 font-black text-xs flex items-center justify-center gap-1"
+            >
+              <Phone size={14} /> Call
+            </a>
+          ) : (
+            <span className="py-2.5 px-2 rounded-xl bg-slate-100 text-slate-400 border border-slate-200 font-black text-xs flex items-center justify-center gap-1">
+              <Phone size={14} /> Call
+            </span>
+          )}
           <button
             type="button"
             onClick={onOpenChat}
@@ -241,22 +306,22 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
           >
             <MessageSquare size={14} /> Chat
           </button>
-          {selectedJob.isConfirmed ? (
+          {selectedJob?.isConfirmed ? (
             <span className="py-2.5 px-2 rounded-xl bg-emerald-50 text-emerald-700 font-black text-xs flex items-center justify-center">
               Confirmed
             </span>
-          ) : selectedJob.hasApplied ? (
+          ) : selectedJob?.hasApplied ? (
             <span className="py-2.5 px-2 rounded-xl bg-slate-100 text-slate-600 font-black text-xs flex items-center justify-center">
               Applied
             </span>
           ) : (
             <button
               type="button"
-              onClick={() => handleApply(selectedJob.id)}
-              disabled={applyingJobId === selectedJob.id}
-              className="py-2.5 px-2 rounded-xl bg-emerald-600 text-white font-black text-xs flex items-center justify-center gap-1"
+              onClick={() => selectedJob?.id && handleApply(selectedJob.id)}
+              disabled={!selectedJob?.id || applyingJobId === selectedJob?.id}
+              className="py-2.5 px-2 rounded-xl bg-emerald-600 text-white font-black text-xs flex items-center justify-center gap-1 disabled:opacity-50"
             >
-              <CheckCircle2 size={14} /> {applyingJobId === selectedJob.id ? 'Applying...' : 'Apply'}
+              <CheckCircle2 size={14} /> {applyingJobId === selectedJob?.id ? 'Applying...' : 'Apply'}
             </button>
           )}
         </div>
@@ -359,11 +424,11 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
           </div>
           <div className="bg-slate-50 p-2 rounded-xl border border-slate-100">
             <span className="text-[10px] text-slate-500 block">{isKn ? 'ಒಪ್ಪಿದ ಕೆಲಸ' : 'Accepted'}</span>
-            <span className="font-extrabold text-sm text-slate-800">{stats.totalJobsAccepted}</span>
+            <span className="font-extrabold text-sm text-slate-800">{Math.max(workerAcceptedCount, Number(stats.totalJobsAccepted || 0))}</span>
           </div>
           <div className="bg-emerald-50 p-2 rounded-xl border border-emerald-100">
             <span className="text-[10px] text-emerald-700 font-bold block">{isKn ? 'ಪೂರ್ಣಗೊಂಡಿದೆ' : 'Completed'}</span>
-            <span className="font-extrabold text-sm text-emerald-800">{stats.totalJobsCompleted}</span>
+            <span className="font-extrabold text-sm text-emerald-800">{workerCompletedCount}</span>
           </div>
         </div>
 
@@ -522,7 +587,22 @@ export function WorkerDashboard({ onNavigateToFind, onNavigateToActivity, onOpen
                     <span>•</span>
                     <span className="font-bold text-slate-700">{job.workCategory || 'Daily Work'}</span>
                   </div>
-                  <span className="inline-flex items-center gap-0.5 text-blue-600 font-black shrink-0">
+                  <span
+                    role="button"
+                    tabIndex={0}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openJobDetail(job);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        openJobDetail(job);
+                      }
+                    }}
+                    className="inline-flex items-center gap-0.5 text-blue-600 font-black shrink-0"
+                  >
                     View Details <ChevronRight size={14} />
                   </span>
                 </div>

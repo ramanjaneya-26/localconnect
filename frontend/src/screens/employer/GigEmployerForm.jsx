@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Users, Calendar, Clock, MapPin, ArrowRight, ArrowLeft, RefreshCw, AlertCircle, CheckCircle2, Lock } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
@@ -34,6 +34,8 @@ export function GigEmployerForm({ editingJob = null, onComplete, onDone, onBack 
   const { currentUser, currentGps, registerRole } = useAuth();
   const { t } = useLanguage();
   const isEditMode = Boolean(editingJob);
+  const [isPosting, setIsPosting] = useState(false);
+  const isPostingRef = useRef(false);
   const parsedTimings = parseTimingsPair(editingJob?.timings || editingJob?.workingHours || editingJob?.duration);
 
   // 1. Work - SINGLE-SELECT
@@ -171,6 +173,9 @@ export function GigEmployerForm({ editingJob = null, onComplete, onDone, onBack 
 
   // STEP 2: ONLY NOW save to Firestore when user clicks "Confirm & Post"
   const handleConfirmPost = async () => {
+    if (isPostingRef.current || isPosting || loading) return;
+    isPostingRef.current = true;
+    setIsPosting(true);
     try {
       setLoading(true);
       setErrorMsg('');
@@ -264,37 +269,13 @@ export function GigEmployerForm({ editingJob = null, onComplete, onDone, onBack 
         duration: `${startTime} to ${endTime}`,
         payment: parseFloat(amount),
         salaryType: paymentType,
-        workersRequired: parseInt(noOfWorkers, 10)
+        workersRequired: parseInt(noOfWorkers, 10),
+        requiredWorkers: parseInt(noOfWorkers, 10),
+        workersNeeded: parseInt(noOfWorkers, 10)
       });
       await saveDocumentToFirestore('gigs', gigData.id, { ...gigData, jobType: 'gig', employerId: employerUid });
 
-      // 2. Sync with backend API
-      try {
-        await api.postJob({
-          employerId: currentUser?.id,
-          workCategory: selectedWork,
-          title: `${selectedWork} (${noOfWorkers} workers)`,
-          description: `Gig: ${selectedWork} - ${paymentType}: ₹${amount}. Timings: ${startTime} to ${endTime}`,
-          workplaceAddress: locationData.fullAddress || locationData.address,
-          latitude: locationData.latitude,
-          longitude: locationData.longitude,
-          requiredWorkers: parseInt(noOfWorkers, 10),
-          wagePerWorker: parseFloat(amount),
-          workDate,
-          date: workDate,
-          workSchedule,
-          isWeekend: autoDetectedWeekend,
-          startTime,
-          endTime,
-          paymentType,
-          status: 'pending',
-          collection: 'gigs',
-        });
-      } catch (apiErr) {
-        console.warn('Backend sync warning:', apiErr?.message || apiErr);
-      }
-
-      // 3. Register role if in onboarding flow
+      // 2. Register role if in onboarding flow
       try {
         await registerRole('EMPLOYER', {
           businessName: currentUser?.fullName ? `${currentUser.fullName}'s Gigs` : 'Gig Employer',
@@ -313,6 +294,8 @@ export function GigEmployerForm({ editingJob = null, onComplete, onDone, onBack 
     } catch (err) {
       setErrorMsg(err.message || 'Failed to post gig');
     } finally {
+      isPostingRef.current = false;
+      setIsPosting(false);
       setLoading(false);
     }
   };
@@ -478,12 +461,15 @@ export function GigEmployerForm({ editingJob = null, onComplete, onDone, onBack 
         <div className="pt-6 space-y-3">
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || isPosting}
             onClick={handleConfirmPost}
             className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white font-extrabold rounded-2xl text-sm shadow-xl shadow-blue-600/20 flex items-center justify-center gap-2 transition-all active:scale-95 disabled:bg-slate-200 disabled:text-slate-400"
           >
-            {loading ? (
-              <RefreshCw size={20} className="animate-spin" />
+            {loading || isPosting ? (
+              <>
+                <RefreshCw size={20} className="animate-spin" />
+                <span>Posting...</span>
+              </>
             ) : (
               <>
                 <span>{isEditMode ? 'Update Job' : (t('forms.confirmAndPost') || 'Confirm & Post')}</span>

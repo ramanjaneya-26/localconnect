@@ -78,46 +78,50 @@ function parseNominatimAddress(data, lat, lng) {
 /**
  * Reverse geocode lat/lng using OpenStreetMap Nominatim
  */
-export async function reverseGeocodeCoords(lat, lng) {
+export async function reverseGeocodeCoords(lat, lng, lang = 'en') {
   if (!isOnline()) {
     throw new Error('No internet connection. Please connect to the internet to fetch location details.');
   }
   const nLat = Number(lat);
   const nLng = Number(lng);
+  const langParam = lang === 'kn' ? 'kn' : 'en';
   const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
     nLat
-  )}&lon=${encodeURIComponent(nLng)}&addressdetails=1&zoom=18`;
+  )}&lon=${encodeURIComponent(nLng)}&addressdetails=1&zoom=18&accept-language=${langParam}&language=${langParam}`;
 
   const res = await fetch(url, {
     headers: {
-      Accept: 'application/json'
+      Accept: 'application/json',
+      'Accept-Language': langParam
     }
   });
   if (!res.ok) {
     throw new Error('Unable to fetch address for this pin. Please try again.');
   }
   const data = await res.json();
-  return parseNominatimAddress(data, nLat, nLng);
+  return { ...parseNominatimAddress(data, nLat, nLng), lang: langParam };
 }
 
 /**
  * Search places by name/address (Places Autocomplete via Nominatim, biased to Bengaluru / India)
  */
-export async function searchPlacesAutocomplete(query) {
+export async function searchPlacesAutocomplete(query, lang = 'en') {
   const q = String(query || '').trim();
   if (!q || q.length < 2) return [];
   if (!isOnline()) {
     throw new Error('No internet connection. Cannot search places offline.');
   }
 
+  const langParam = lang === 'kn' ? 'kn' : 'en';
   // Bias towards India and Bengaluru viewbox while still allowing any Indian place
   const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(
     q
-  )}&countrycodes=in&addressdetails=1&limit=6&viewbox=77.35,13.20,77.85,12.75`;
+  )}&countrycodes=in&addressdetails=1&limit=6&viewbox=77.35,13.20,77.85,12.75&accept-language=${langParam}&language=${langParam}`;
 
   const res = await fetch(url, {
     headers: {
-      Accept: 'application/json'
+      Accept: 'application/json',
+      'Accept-Language': langParam
     }
   });
   if (!res.ok) {

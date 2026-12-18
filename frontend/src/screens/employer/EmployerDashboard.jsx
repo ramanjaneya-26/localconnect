@@ -6,6 +6,7 @@ import { api } from '../../services/api';
 import {
   subscribeJobPosts,
   isJobFilled,
+  isRecruitmentJob,
   normalizeJobCounts,
   subscribeEmployerAcceptedJobIds,
   subscribeEmployerJobApplications,
@@ -307,8 +308,34 @@ export function EmployerDashboard({ onNavigateToPostJob, onEditJob, onViewApplic
     ...firestoreJobs,
     ...backendJobs.filter((bj) => !firestoreJobs.some((fj) => String(fj.id) === String(bj.id)))
   ];
-  const activeJobs = allJobs.filter((j) => !isJobFilled(j));
-  const historyJobs = allJobs.filter((j) => isJobFilled(j));
+  const isHistoryJob = (job) => {
+    const statusUpper = String(job?.status || '').toUpperCase();
+    if (['COMPLETED', 'PAID', 'HIRED', 'CANCELLED', 'EXPIRED', 'CLOSED'].includes(statusUpper)) {
+      return true;
+    }
+    const apps = getApplicationsForJob(job);
+    if (apps.length === 0) return false;
+    const hasActiveApp = apps.some((a) => {
+      const st = String(a?.status || '').toLowerCase();
+      return st === 'accepted' || st === 'started' || st === 'verified';
+    });
+    if (hasActiveApp) return false;
+    return apps.some((a) => {
+      const st = String(a?.status || '').toLowerCase();
+      const pSt = String(a?.paymentStatus || '').toLowerCase();
+      return (
+        st === 'completed' ||
+        st === 'hired' ||
+        st === 'cancelled' ||
+        st === 'expired' ||
+        pSt === 'payment_confirmed' ||
+        pSt === 'paid_by_employer' ||
+        pSt === 'waiting_for_worker_confirmation'
+      );
+    });
+  };
+  const activeJobs = allJobs.filter((j) => !isHistoryJob(j));
+  const historyJobs = allJobs.filter((j) => isHistoryJob(j));
   const jobs = jobTab === 'history' ? historyJobs : activeJobs;
 
   const handleMarkJobCompleted = async (jobId) => {
@@ -555,17 +582,9 @@ export function EmployerDashboard({ onNavigateToPostJob, onEditJob, onViewApplic
                 <span className="font-bold text-slate-800">{liveJob.workDate || liveJob.date || 'Immediate'}</span>
               </div>
             </div>
-            <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-              <div>
-                <span className="text-[10px] font-black uppercase text-slate-400 block">Phone</span>
-                <span className="font-black text-slate-900">{empPhone}</span>
-              </div>
-              <a
-                href={`tel:${empPhone}`}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 text-blue-700 border border-blue-200 font-black text-xs"
-              >
-                <Phone size={13} /> Call
-              </a>
+            <div className="pt-2 border-t border-slate-100">
+              <span className="text-[10px] font-black uppercase text-slate-400 block">Phone</span>
+              <span className="font-black text-slate-900">{empPhone}</span>
             </div>
           </div>
 
@@ -576,8 +595,8 @@ export function EmployerDashboard({ onNavigateToPostJob, onEditJob, onViewApplic
             </p>
           </div>
 
-          {/* Extra Employer Actions (OTP / Complete / Pay) */}
-          {(hasConfirmedWorker || liveJob.status === 'VERIFIED_WORK_STARTED') && (
+          {/* Extra Employer Actions (OTP / Complete / Pay - Gig jobs only) */}
+          {!isRecruitmentJob(liveJob) && (hasConfirmedWorker || liveJob.status === 'VERIFIED_WORK_STARTED') && (
             <div className="flex flex-wrap gap-2">
               {hasConfirmedWorker && liveJob.status === 'AWAITING_MEETING_VERIFICATION' && (
                 <button

@@ -445,7 +445,7 @@ export const translations = {
       role: 'Role',
       notifications: 'Notifications',
       roles: {
-        WORKER: 'Worker',
+        WORKER: 'Gig Worker',
         EMPLOYER: 'Employer',
         CUSTOMER: 'Customer',
         SERVICE_PROVIDER: 'Service Provider',

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Building2,
   FileText,
@@ -40,6 +40,8 @@ export function PartFullTimeEmployerForm({ editingJob = null, onComplete, onDone
   const { currentUser, currentGps, registerRole } = useAuth();
   const { t } = useLanguage();
   const isEditMode = Boolean(editingJob);
+  const [isPosting, setIsPosting] = useState(false);
+  const isPostingRef = useRef(false);
   const parsedTimings = parseTimingsPair(editingJob?.timings || editingJob?.workingHours || editingJob?.startTime);
 
   // 1. Org name - text
@@ -187,6 +189,9 @@ export function PartFullTimeEmployerForm({ editingJob = null, onComplete, onDone
 
   // STEP 2: ONLY NOW save to Firestore when user clicks "Confirm & Post"
   const handleConfirmPost = async () => {
+    if (isPostingRef.current || isPosting || loading) return;
+    isPostingRef.current = true;
+    setIsPosting(true);
     try {
       setLoading(true);
       setErrorMsg('');
@@ -294,40 +299,13 @@ export function PartFullTimeEmployerForm({ editingJob = null, onComplete, onDone
         workSchedule,
         isWeekend: autoDetectedWeekend,
         ...(workDate ? { date: workDate } : {}),
-        workersRequired: 1
+        workersRequired: 1,
+        requiredWorkers: 1,
+        workersNeeded: 1
       });
       await saveDocumentToFirestore('jobs', jobRecord.id, { ...jobRecord, jobType: 'part_full_time', employerId: employerUid });
 
-      // 2. Sync to backend API
-      try {
-        await api.postJob({
-          employerId: currentUser?.id,
-          workCategory: 'Full-time / Part-time',
-          title: `${orgName.trim()} - ${employmentType}`,
-          description: jobDescription.trim(),
-          workplaceAddress: locationData.fullAddress || locationData.address,
-          latitude: locationData.latitude,
-          longitude: locationData.longitude,
-          requiredWorkers: 1,
-          wagePerWorker: parseFloat(salaryAmount),
-          salaryType,
-          employmentType,
-          educationReq,
-          experienceReq,
-          workSchedule,
-          isWeekend: autoDetectedWeekend,
-          ...(workDate ? { date: workDate, workDate } : {}),
-          startTime,
-          endTime,
-          contact: contact.trim(),
-          status: 'pending',
-          collection: 'jobs',
-        });
-      } catch (apiErr) {
-        console.warn('Backend sync warning:', apiErr?.message || apiErr);
-      }
-
-      // 3. Register role for employer if in onboarding
+      // 2. Register role for employer if in onboarding
       try {
         await registerRole('EMPLOYER', {
           businessName: orgName.trim(),
@@ -348,6 +326,8 @@ export function PartFullTimeEmployerForm({ editingJob = null, onComplete, onDone
     } catch (err) {
       setErrorMsg(err.message || 'Failed to post job');
     } finally {
+      isPostingRef.current = false;
+      setIsPosting(false);
       setLoading(false);
     }
   };
@@ -527,12 +507,15 @@ export function PartFullTimeEmployerForm({ editingJob = null, onComplete, onDone
         <div className="pt-6 space-y-3">
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || isPosting}
             onClick={handleConfirmPost}
             className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white font-extrabold rounded-2xl text-sm shadow-xl shadow-blue-600/20 flex items-center justify-center gap-2 transition-all active:scale-95 disabled:bg-slate-200 disabled:text-slate-400"
           >
-            {loading ? (
-              <RefreshCw size={20} className="animate-spin" />
+            {loading || isPosting ? (
+              <>
+                <RefreshCw size={20} className="animate-spin" />
+                <span>Posting...</span>
+              </>
             ) : (
               <>
                 <span>{isEditMode ? 'Update Job' : (t('forms.confirmAndPost') || 'Confirm & Post')}</span>

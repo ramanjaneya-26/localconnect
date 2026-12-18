@@ -19,6 +19,7 @@ import {
   searchPlacesAutocomplete,
   getDeviceCurrentPosition
 } from '../utils/locationUtils';
+import { useLanguage } from '../context/LanguageContext';
 
 export function MapPinModal({
   isOpen,
@@ -27,6 +28,8 @@ export function MapPinModal({
   initialLocation = null,
   title = 'Set Exact Location on Maps'
 }) {
+  const { currentLang } = useLanguage();
+  const geoLang = currentLang === 'kn' ? 'kn' : 'en';
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const reverseTimerRef = useRef(null);
@@ -74,7 +77,7 @@ export function MapPinModal({
     setResolvingAddress(true);
     setGeoError('');
     try {
-      const resolved = await reverseGeocodeCoords(lat, lng);
+      const resolved = await reverseGeocodeCoords(lat, lng, geoLang);
       setPinData(resolved);
     } catch (err) {
       setGeoError(err?.message || 'Unable to fetch address for this pin. Check internet connection.');
@@ -86,7 +89,7 @@ export function MapPinModal({
     } finally {
       setResolvingAddress(false);
     }
-  }, []);
+  }, [geoLang]);
 
   // Initialize Leaflet map when modal opens
   useEffect(() => {
@@ -199,7 +202,7 @@ export function MapPinModal({
       }
       setSearching(true);
       try {
-        const results = await searchPlacesAutocomplete(trimmed);
+        const results = await searchPlacesAutocomplete(trimmed, geoLang);
         setSearchResults(results);
         if (results.length === 0) {
           setSearchError('No matching places found. Try a street, landmark, or area name.');

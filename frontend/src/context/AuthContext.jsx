@@ -63,15 +63,36 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     loadDemoUsers();
     detectDeviceGps();
-    const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser?.uid) {
-        localStorage.setItem('localconnect_firebase_uid', fbUser.uid);
-        await loadUser(fbUser.uid);
-      } else {
-        await loadUser();
+    let cancelled = false;
+    let unsubAuth = () => {};
+
+    (async () => {
+      const isActiveSession =
+        typeof window !== 'undefined' && sessionStorage.getItem('localconnect_active_session');
+      if (!isActiveSession) {
+        if (typeof window !== 'undefined') {
+          sessionStorage.setItem('localconnect_active_session', '1');
+        }
+        localStorage.removeItem('localconnect_userid');
+        localStorage.removeItem('localconnect_firebase_uid');
+        localStorage.removeItem('localconnect_workerType');
+        await signOut(auth).catch(() => {});
       }
-    });
-    return () => unsubAuth();
+      if (cancelled) return;
+      unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
+        if (fbUser?.uid) {
+          localStorage.setItem('localconnect_firebase_uid', fbUser.uid);
+          await loadUser(fbUser.uid);
+        } else {
+          await loadUser();
+        }
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubAuth();
+    };
   }, []);
 
   const loadDemoUsers = () => {

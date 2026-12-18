@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { Send, ShieldAlert, MessageSquare, ChevronLeft, CheckCircle2 } from 'lucide-react';
-import { doc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Send, ShieldAlert, MessageSquare, ChevronLeft, CheckCircle2, User } from 'lucide-react';
+import { doc, getDoc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
@@ -10,10 +10,28 @@ import {
   subscribeUserChatThreads,
   subscribeThreadMessages,
   sendThreadMessage,
+  markThreadAsRead,
+  subscribeNotifications,
+  isChatMessageNotification,
   getApplicationForChatThread,
   saveWorkerProfile
 } from '../../services/firestoreService';
 import { confirmPaymentByWorker } from '../../services/paymentService';
+
+function formatDmTimeShort(iso) {
+  if (!iso) return '';
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay === 1) return 'yesterday';
+  return `${diffDay}d`;
+}
 
 export function ChatScreen({ initialThread = null, onClearInitialThread }) {
   const { currentUser } = useAuth();
@@ -26,6 +44,8 @@ export function ChatScreen({ initialThread = null, onClearInitialThread }) {
   const [threads, setThreads] = useState([]);
   const [loadingThreads, setLoadingThreads] = useState(true);
   const [activeThread, setActiveThread] = useState(initialThread || null);
+  const [unreadThreadIds, setUnreadThreadIds] = useState(new Set());
+  const [userPhotos, setUserPhotos] = useState({});
   const [messages, setMessages] = useState([]);
   const [threadApp, setThreadApp] = useState(null);
   const [threadJob, setThreadJob] = useState(null);
@@ -41,6 +61,7 @@ export function ChatScreen({ initialThread = null, onClearInitialThread }) {
   useEffect(() => {
     if (!currentUserId) {
       setThreads([]);
+      setUnreadThreadIds(new Set());
       setLoadingThreads(false);
       return;
     }
@@ -49,8 +70,43 @@ export function ChatScreen({ initialThread = null, onClearInitialThread }) {
       setThreads(list);
       setLoadingThreads(false);
     });
-    return () => unsub();
+    const unsubNotif = subscribeNotifications(currentUserId, (notifs) => {
+      const ids = new Set();
+      (notifs || []).forEach((n) => {
+        if (n?.read || n?.isRead) return;
+        if (!isChatMessageNotification(n)) return;
+        const cid = n?.chatId || n?.relatedId;
+        if (cid) ids.add(String(cid));
+      });
+      setUnreadThreadIds(ids);
+    });
+    return () => {
+      unsub();
+      if (typeof unsubNotif === 'function') unsubNotif();
+    };
   }, [currentUserId]);
+
+  useEffect(() => {
+    const missingIds = new Set();
+    threads.forEach((t) => {
+      const otherId = String(t.employerId) === currentUserId ? String(t.workerId || '') : String(t.employerId || '');
+      if (otherId && userPhotos[otherId] === undefined) {
+        missingIds.add(otherId);
+      }
+    });
+    if (missingIds.size === 0) return;
+    missingIds.forEach((uid) => {
+      getDoc(doc(db, 'users', uid))
+        .then((snap) => {
+          const d = snap.exists() ? snap.data() : {};
+          const photo = d?.profilePhoto || d?.photoUrl || '';
+          setUserPhotos((prev) => ({ ...prev, [uid]: photo }));
+        })
+        .catch(() => {
+          setUserPhotos((prev) => ({ ...prev, [uid]: '' }));
+        });
+    });
+  }, [threads, currentUserId, userPhotos]);
 
   useEffect(() => {
     const tid = activeThread?.threadId || activeThread?.id;
@@ -59,6 +115,9 @@ export function ChatScreen({ initialThread = null, onClearInitialThread }) {
       setThreadApp(null);
       setThreadJob(null);
       return;
+    }
+    if (currentUserId) {
+      markThreadAsRead(tid, currentUserId).catch(() => {});
     }
     const unsub = subscribeThreadMessages(tid, setMessages);
     let unsubApp = null;
@@ -118,26 +177,42 @@ export function ChatScreen({ initialThread = null, onClearInitialThread }) {
     }
   };
 
-  // 1. Thread List View (default when clicking Messages in bottom nav)
+  const sortedThreads = useMemo(() => {
+    const isThreadUnread = (t) => {
+      const tid = String(t?.threadId || t?.id || '');
+      const unreadArr = Array.isArray(t?.unreadFor) ? t.unreadFor.map(String) : [];
+      return unreadArr.includes(currentUserId) || unreadThreadIds.has(tid);
+    };
+    return [...threads].sort((a, b) => {
+      const ua = isThreadUnread(a) ? 0 : 1;
+      const ub = isThreadUnread(b) ? 0 : 1;
+      if (ua !== ub) return ua - ub;
+      const ta = new Date(a.lastMessageAt || 0).getTime() || 0;
+      const tb = new Date(b.lastMessageAt || 0).getTime() || 0;
+      return tb - ta;
+    });
+  }, [threads, currentUserId, unreadThreadIds]);
+
+  // 1. Thread List View (Instagram DM style)
   if (!activeThread) {
     return (
-      <div className="flex-1 flex flex-col bg-slate-50 h-full overflow-hidden">
+      <div className="flex-1 flex flex-col bg-white h-full overflow-hidden">
         <div className="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between">
           <h2 className="font-black text-base text-slate-900">
-            {isKn ? 'ಸಂದೇಶಗಳು (Messages)' : 'Messages'}
+            {isKn ? 'ಚಾಟ್ (Chat)' : 'Chat'}
           </h2>
           <span className="text-xs font-bold text-slate-500">
             {threads.length} {threads.length === 1 ? 'Chat' : 'Chats'}
           </span>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
           {loadingThreads ? (
             <div className="text-center py-12 text-xs text-slate-400">
-              Loading messages...
+              Loading chats...
             </div>
-          ) : threads.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-2 mt-4">
+          ) : sortedThreads.length === 0 ? (
+            <div className="p-8 text-center space-y-2 mt-4">
               <MessageSquare size={32} className="mx-auto text-slate-300" />
               <p className="font-black text-sm text-slate-700">
                 {isKn ? 'ಇನ್ನೂ ಯಾವುದೇ ಸಂದೇಶಗಳಿಲ್ಲ' : 'No messages yet'}
@@ -147,37 +222,60 @@ export function ChatScreen({ initialThread = null, onClearInitialThread }) {
               </p>
             </div>
           ) : (
-            threads.map((thread) => {
+            sortedThreads.map((thread) => {
               const otherName = getOtherPartyName(thread);
-              const tid = thread.threadId || thread.id;
+              const otherId = String(thread.employerId) === currentUserId ? String(thread.workerId || '') : String(thread.employerId || '');
+              const otherPhoto = userPhotos[otherId] || '';
+              const tid = String(thread.threadId || thread.id);
+              const unreadArr = Array.isArray(thread.unreadFor) ? thread.unreadFor.map(String) : [];
+              const isUnread = unreadArr.includes(currentUserId) || unreadThreadIds.has(tid);
+              const timeShort = formatDmTimeShort(thread.lastMessageAt);
+              const seenShort = formatDmTimeShort(thread.seenAt || thread.lastMessageAt);
+
               return (
                 <button
                   key={tid}
                   type="button"
-                  onClick={() => setActiveThread(thread)}
-                  className="w-full text-left bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs hover:border-blue-300 transition-all flex items-center gap-3"
+                  onClick={() => {
+                    markThreadAsRead(tid, currentUserId).catch(() => {});
+                    setActiveThread(thread);
+                  }}
+                  className="w-full text-left bg-white px-4 py-3 hover:bg-slate-50 active:bg-slate-100 transition-colors flex items-center gap-3"
                 >
-                  <div className="w-11 h-11 rounded-full bg-green-100 text-green-800 font-black text-base flex items-center justify-center border border-green-200 shrink-0">
-                    {otherName.trim().charAt(0).toUpperCase()}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="font-black text-sm text-slate-900 truncate">
-                        {otherName}
-                      </h3>
-                      {thread.lastMessageAt && (
-                        <span className="text-[10px] text-slate-400 shrink-0">
-                          {new Date(thread.lastMessageAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                        </span>
-                      )}
+                  {otherPhoto ? (
+                    <img
+                      src={otherPhoto}
+                      alt={otherName}
+                      className="w-12 h-12 rounded-full object-cover border border-slate-200 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-12 h-12 rounded-full bg-slate-200 text-slate-500 flex items-center justify-center shrink-0">
+                      <User size={22} />
                     </div>
-                    <p className="text-[11px] font-bold text-blue-700 truncate">
+                  )}
+
+                  <div className="flex-1 min-w-0">
+                    <h3 className={`text-sm text-slate-900 truncate ${isUnread ? 'font-black' : 'font-semibold'}`}>
+                      {otherName}
+                    </h3>
+                    <p className={`text-xs truncate mt-0.5 ${isUnread ? 'font-bold text-slate-900' : 'text-slate-500'}`}>
+                      {isUnread
+                        ? `${thread.lastMessage || 'New message'}${timeShort ? ` • ${timeShort}` : ''}`
+                        : thread.seenAt
+                        ? `Seen ${seenShort === 'now' ? 'just now' : seenShort === 'yesterday' ? 'yesterday' : `${seenShort} ago`}`
+                        : `${thread.lastMessage || 'Start conversation'}${timeShort ? ` • ${timeShort}` : ''}`}
+                    </p>
+                    <p className="text-[11px] text-slate-400 truncate mt-0.5">
                       {thread.jobTitle || 'Job'}
                     </p>
-                    <p className="text-xs text-slate-500 truncate mt-0.5">
-                      {thread.lastMessage || 'Start conversation'}
-                    </p>
                   </div>
+
+                  {isUnread && (
+                    <span
+                      className="w-2.5 h-2.5 rounded-full bg-blue-600 shrink-0"
+                      aria-label="Unread message"
+                    />
+                  )}
                 </button>
               );
             })

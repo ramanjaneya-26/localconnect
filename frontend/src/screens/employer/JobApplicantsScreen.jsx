@@ -34,7 +34,9 @@ import {
   rateWorkerByEmployer,
   createOrGetChatThread,
   verifyWorkDayOtp,
-  markApplicationIncomplete
+  ensureWorkDayOtpForApplication,
+  markApplicationIncomplete,
+  isRecruitmentJob
 } from '../../services/firestoreService';
 import {
   PAYMENT_METHODS,
@@ -50,7 +52,15 @@ function computeReliabilityPct(stats) {
   return Math.round((completed / denom) * 100);
 }
 
-export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack, onApplicantConfirmed, onOpenChat }) {
+export function JobApplicantsScreen({
+  jobId,
+  highlightApplicantId = null,
+  autoRateApplicantId = null,
+  onClearAutoRate,
+  onBack,
+  onApplicantConfirmed,
+  onOpenChat
+}) {
   const { currentUser } = useAuth();
   const [job, setJob] = useState(null);
   const [applicants, setApplicants] = useState([]);
@@ -59,8 +69,13 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
   const [selectedApplicantId, setSelectedApplicantId] = useState(null);
   const [sortBy, setSortBy] = useState('reliability'); // 'reliability' | 'rating' | 'completed' | 'lowest_noshow'
   const [ratingValue, setRatingValue] = useState(5);
+  const [perfRating, setPerfRating] = useState(5);
+  const [behavRating, setBehavRating] = useState(5);
+  const [qualRating, setQualRating] = useState(5);
   const [ratingComment, setRatingComment] = useState('');
   const [submittingRating, setSubmittingRating] = useState(false);
+  const [ratePromptInfo, setRatePromptInfo] = useState(null);
+  const [rateModalApp, setRateModalApp] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [otpTargetApp, setOtpTargetApp] = useState(null);
@@ -100,6 +115,21 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
     };
   }, [jobId]);
 
+  useEffect(() => {
+    if (!autoRateApplicantId || applicants.length === 0) return;
+    const match = applicants.find(
+      (a) => String(a.applicationId || a.id) === String(autoRateApplicantId)
+    );
+    if (match && !match.employerRated) {
+      setPerfRating(5);
+      setBehavRating(5);
+      setQualRating(5);
+      setRatingComment('');
+      setRateModalApp(match);
+    }
+    if (onClearAutoRate) onClearAutoRate();
+  }, [autoRateApplicantId, applicants, onClearAutoRate]);
+
   const handleStatusChange = async (application, newStatus) => {
     if (newStatus === 'Accepted' && String(application.status || '').toLowerCase() === 'accepted') {
       setErrorMsg('Already accepted');
@@ -113,6 +143,13 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
       const employerName = currentUser?.fullName || currentUser?.name || job?.employerName || 'Employer';
       await updateApplicationStatus({ application, newStatus, employerId, employerName });
       setSuccessMsg(`Application marked as ${newStatus}.`);
+      if (newStatus === 'Hired' && !application.employerRated) {
+        setRatePromptInfo({
+          application,
+          title: 'Worker Hired ✅',
+          message: `You hired ${application.workerName || 'the worker'} for ${job?.title || application.jobTitle || 'this job'}. Please rate ${application.workerName || 'the worker'} based on your experience.`
+        });
+      }
       if (newStatus === 'Accepted' && onApplicantConfirmed) {
         onApplicantConfirmed();
       }
@@ -148,21 +185,27 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
     }
   };
 
-  const handleRateWorker = async (application) => {
+  const handleRateWorker = async (application, useCategories = false) => {
     try {
       setSubmittingRating(true);
       setErrorMsg('');
       const employerId = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
       const employerName = currentUser?.fullName || currentUser?.name || 'Employer';
+      const avg = useCategories
+        ? Math.round(((perfRating + behavRating + qualRating) / 3) * 10) / 10
+        : ratingValue;
       await rateWorkerByEmployer({
         application,
         employerId,
         employerName,
-        rating: ratingValue,
+        rating: avg,
+        ...(useCategories ? { performance: perfRating, behaviour: behavRating, workQuality: qualRating } : {}),
         comment: ratingComment.trim()
       });
       setRatingComment('');
-      setSuccessMsg(`Rated worker ${ratingValue} ★ successfully!`);
+      setRateModalApp(null);
+      setRatePromptInfo(null);
+      setSuccessMsg(`Rated worker ${avg} ★ successfully!`);
     } catch (err) {
       setErrorMsg(err?.message || 'Failed to submit rating');
     } finally {
@@ -174,6 +217,9 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
     setOtpTargetApp(application);
     setOtpBoxes(['', '', '', '']);
     setOtpVerifyError('');
+    if (application) {
+      ensureWorkDayOtpForApplication(application, job, null, { forceGenerate: true }).catch(() => {});
+    }
     setTimeout(() => {
       otpInputRefs.current[0]?.focus();
     }, 100);
@@ -310,6 +356,15 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
           ? `Paid ₹${res.paymentAmount} (${res.paymentMethod}). Keypad worker SMS sent.`
           : `Marked ₹${res.paymentAmount} paid by ${res.paymentMethod}. Waiting for worker confirmation.`
       );
+      if (!app.employerRated) {
+        const wName = app.workerName || 'Worker';
+        const jTitle = job?.title || app.jobTitle || 'this job';
+        setRatePromptInfo({
+          application: app,
+          title: 'Payment Completed ✅',
+          message: `You paid ₹${res.paymentAmount} to ${wName} for ${jTitle}. Please rate ${wName} based on his work.`
+        });
+      }
     } catch (err) {
       setErrorMsg(err?.message || 'Could not record payment');
     } finally {
@@ -781,7 +836,86 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
                       );
                     }
 
+                    if (stLower === 'hired') {
+                      return (
+                        <div className="w-full space-y-2 pt-1">
+                          <div className="px-3 py-2 bg-emerald-100 text-emerald-900 border border-emerald-300 rounded-xl text-xs font-black flex items-center justify-between">
+                            <span>✓ Hired / Joined</span>
+                          </div>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenWorkerChat(app)}
+                              className="flex-1 py-2 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1 shadow-sm"
+                            >
+                              <MessageSquare size={14} /> Chat with Worker
+                            </button>
+                            {app.workerPhone && (
+                              <a
+                                href={`tel:${app.workerPhone}`}
+                                className="flex-1 py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-900 border border-slate-200 rounded-xl text-xs font-black flex items-center justify-center gap-1"
+                              >
+                                <Phone size={14} /> Call Worker
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (stLower === 'not selected') {
+                      return (
+                        <span className="px-3 py-2 bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-black flex items-center gap-1">
+                          <XCircle size={14} /> NOT SELECTED
+                        </span>
+                      );
+                    }
+
                     if (stLower === 'accepted') {
+                      if (isRecruitmentJob(job) || isRecruitmentJob(app)) {
+                        return (
+                          <div className="w-full space-y-2 pt-1">
+                            <div className="px-3 py-2 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-black">
+                              ✓ Accepted - Chat to discuss joining
+                            </div>
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenWorkerChat(app)}
+                                className="flex-1 py-2 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1 shadow-sm"
+                              >
+                                <MessageSquare size={14} /> Chat with Worker
+                              </button>
+                              {app.workerPhone && (
+                                <a
+                                  href={`tel:${app.workerPhone}`}
+                                  className="flex-1 py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-900 border border-slate-200 rounded-xl text-xs font-black flex items-center justify-center gap-1"
+                                >
+                                  <Phone size={14} /> Call Worker
+                                </a>
+                              )}
+                            </div>
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => handleStatusChange(app, 'Hired')}
+                                className="flex-1 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1 shadow-sm"
+                              >
+                                <CheckCircle2 size={14} /> Mark as Hired / Joined
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => handleStatusChange(app, 'Not Selected')}
+                                className="flex-1 py-2.5 px-3 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-xl text-xs font-black flex items-center justify-center gap-1"
+                              >
+                                <XCircle size={14} /> Mark as Not Selected
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
                       return (
                         <div className="w-full space-y-2 pt-1">
                           <div className="flex items-center gap-2">
@@ -856,6 +990,104 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
       )}
 
       {/* Full Worker Profile Modal (users + WorkerProfiles + workerStats) */}
+      {ratePromptInfo && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl w-full max-w-sm p-5 space-y-4 shadow-2xl border border-slate-200">
+            <h3 className="font-black text-base text-slate-900">{ratePromptInfo.title}</h3>
+            <p className="text-xs text-slate-700 leading-relaxed font-medium">{ratePromptInfo.message}</p>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = ratePromptInfo.application;
+                  setRatePromptInfo(null);
+                  setPerfRating(5);
+                  setBehavRating(5);
+                  setQualRating(5);
+                  setRatingComment('');
+                  setRateModalApp(target);
+                }}
+                className="w-full py-3 bg-amber-500 hover:bg-amber-600 text-white font-black rounded-xl text-xs shadow-sm"
+              >
+                ⭐ Rate Worker Now
+              </button>
+              <button
+                type="button"
+                onClick={() => setRatePromptInfo(null)}
+                className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs"
+              >
+                Rate Later
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {rateModalApp && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl w-full max-w-sm p-5 space-y-3.5 shadow-2xl border border-slate-200">
+            <div className="flex items-center justify-between">
+              <h3 className="font-black text-base text-slate-900">
+                Rate {rateModalApp.workerName || 'Worker'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRateModalApp(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {[
+              { label: 'Performance', value: perfRating, setter: setPerfRating },
+              { label: 'Behaviour', value: behavRating, setter: setBehavRating },
+              { label: 'Work Quality', value: qualRating, setter: setQualRating }
+            ].map((cat) => (
+              <div key={cat.label} className="space-y-1">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+                  <span>{cat.label}</span>
+                  <span className="text-amber-600">{cat.value} ★</span>
+                </div>
+                <div className="flex gap-1.5">
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => cat.setter(n)}
+                      className={`flex-1 py-1.5 rounded-lg border flex items-center justify-center ${
+                        cat.value >= n
+                          ? 'bg-amber-100 border-amber-400 text-amber-600'
+                          : 'bg-white border-slate-200 text-slate-400'
+                      }`}
+                    >
+                      <Star size={15} fill={cat.value >= n ? 'currentColor' : 'none'} />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+
+            <textarea
+              rows={2}
+              value={ratingComment}
+              onChange={(e) => setRatingComment(e.target.value)}
+              placeholder="Optional comment about the worker..."
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs outline-none focus:border-amber-500"
+            />
+
+            <button
+              type="button"
+              disabled={submittingRating}
+              onClick={() => handleRateWorker(rateModalApp, true)}
+              className="w-full py-3 bg-amber-500 hover:bg-amber-600 text-white font-black rounded-xl text-xs shadow-sm disabled:opacity-60"
+            >
+              {submittingRating ? 'Submitting...' : 'Submit Rating'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {selectedApplicant && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl w-full max-w-sm p-5 space-y-3 shadow-2xl max-h-[88vh] overflow-y-auto">
@@ -990,6 +1222,59 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
                       )}
 
                       {String(selectedApplicant.status || '').toLowerCase() === 'accepted' && (
+                        isRecruitmentJob(job) || isRecruitmentJob(selectedApplicant) ? (
+                          <div className="space-y-2">
+                            <div className="px-3 py-2 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-black">
+                              ✓ Accepted - Chat to discuss joining
+                            </div>
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedApplicantId(null);
+                                  handleOpenWorkerChat(selectedApplicant);
+                                }}
+                                className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-black text-xs flex items-center justify-center gap-1"
+                              >
+                                <MessageSquare size={14} /> Chat with Worker
+                              </button>
+                              {selectedApplicant.workerPhone && (
+                                <a
+                                  href={`tel:${selectedApplicant.workerPhone}`}
+                                  className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-900 border border-slate-200 rounded-xl font-black text-xs flex items-center justify-center gap-1"
+                                >
+                                  <Phone size={14} /> Call Worker
+                                </a>
+                              )}
+                            </div>
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  const target = selectedApplicant;
+                                  setSelectedApplicantId(null);
+                                  handleStatusChange(target, 'Hired');
+                                }}
+                                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-black text-xs flex items-center justify-center gap-1"
+                              >
+                                <CheckCircle2 size={14} /> Mark as Hired / Joined
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  const target = selectedApplicant;
+                                  setSelectedApplicantId(null);
+                                  handleStatusChange(target, 'Not Selected');
+                                }}
+                                className="flex-1 py-2.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-xl font-black text-xs flex items-center justify-center gap-1"
+                              >
+                                <XCircle size={14} /> Mark as Not Selected
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
                         <div className="space-y-2">
                           <div className="flex items-center justify-between gap-2">
                             <span className="px-3 py-1.5 bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-black flex items-center gap-1">
@@ -1018,6 +1303,7 @@ export function JobApplicantsScreen({ jobId, highlightApplicantId = null, onBack
                             <KeyRound size={14} /> Verify Worker Arrival / Enter OTP
                           </button>
                         </div>
+                        )
                       )}
 
                       {(String(selectedApplicant.status || '').toLowerCase() === 'started' ||

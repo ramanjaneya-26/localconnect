@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { MapPin, Navigation, Map, Check, AlertCircle, RefreshCw } from 'lucide-react';
 import { MapPinModal } from './MapPinModal';
+import { useLanguage } from '../context/LanguageContext';
 import {
   hasValidCoords,
   isOnline,
@@ -16,8 +17,11 @@ export function ExactLocationPicker({
   helperText = 'Only exact GPS or Map Pin locations are allowed.',
   error = '',
   compact = false,
-  mapTitle = 'Set Exact Location on Maps'
+  mapTitle = 'Set Exact Location on Maps',
+  hideAddressDetails = false
 }) {
+  const { currentLang } = useLanguage();
+  const geoLang = currentLang === 'kn' ? 'kn' : 'en';
   const [isMapOpen, setIsMapOpen] = useState(false);
   const [gpsLoading, setGpsLoading] = useState(false);
   const [localError, setLocalError] = useState('');
@@ -34,7 +38,7 @@ export function ExactLocationPicker({
     setGpsLoading(true);
     try {
       const coords = await getDeviceCurrentPosition();
-      const resolved = await reverseGeocodeCoords(coords.latitude, coords.longitude);
+      const resolved = await reverseGeocodeCoords(coords.latitude, coords.longitude, geoLang);
       onChange({
         ...resolved,
         source: 'gps'
@@ -111,6 +115,15 @@ export function ExactLocationPicker({
 
       {/* Selected Pin Details Card */}
       {isSelected ? (
+        hideAddressDetails ? (
+          <div
+            className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-xs font-bold text-emerald-800 flex items-center gap-1.5"
+            data-testid="selected-location-address"
+          >
+            <Check size={14} strokeWidth={3} className="shrink-0" />
+            <span>Current location set</span>
+          </div>
+        ) : (
         <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-1 text-xs">
           <div className="flex items-start justify-between gap-2">
             <p className="font-bold text-slate-900 leading-snug" data-testid="selected-location-address">
@@ -138,6 +151,7 @@ export function ExactLocationPicker({
             Lat/Lng: {formatCoords(value.latitude ?? value.lat, value.longitude ?? value.lng)}
           </p>
         </div>
+        )
       ) : (
         helperText && (
           <p className="text-[11px] font-medium text-slate-500">{helperText}</p>

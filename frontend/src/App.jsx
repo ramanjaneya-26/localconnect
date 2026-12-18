@@ -4,6 +4,8 @@ import { useLanguage } from './context/LanguageContext';
 import { AndroidDeviceFrame } from './components/AndroidDeviceFrame';
 import { AppHeader } from './components/AppHeader';
 import { AndroidBottomNav } from './components/AndroidBottomNav';
+import { markMessageNotificationsRead, markActivityNotificationsRead } from './services/firestoreService';
+import { stopSpeaking } from './utils/voiceAssistant';
 
 // Modals
 import { LocationPickerModal } from './components/LocationPickerModal';
@@ -45,6 +47,7 @@ export default function App() {
   const [subScreen, setSubScreen] = useState(null); // 'post_job', 'job_applicants', 'request_service', null
   const [selectedJobId, setSelectedJobId] = useState(null);
   const [highlightApplicantId, setHighlightApplicantId] = useState(null);
+  const [autoRateApplicantId, setAutoRateApplicantId] = useState(null);
   const [editingJob, setEditingJob] = useState(null);
   const [selectedChatThread, setSelectedChatThread] = useState(null);
   const [deepLinkJobId, setDeepLinkJobId] = useState(null);
@@ -65,8 +68,8 @@ export default function App() {
 
   // Onboarding flow state
   // App opens directly on Login / Register screen when unauthenticated (no Guest mode)
-  const [onboardingStep, setOnboardingStep] = useState('common_reg');
-  const [langReturnTo, setLangReturnTo] = useState(null); // null | 'app' | 'common_reg'
+  const [onboardingStep, setOnboardingStep] = useState('lang_select');
+  const [langReturnTo, setLangReturnTo] = useState(null); // null | 'app' | 'lang_select'
   const [pendingRoleForOnboarding, setPendingRoleForOnboarding] = useState(null);
   const [selectedSide, setSelectedSide] = useState(null); // 'NEED_WORK' or 'NEED_WORKERS'
 
@@ -84,6 +87,7 @@ export default function App() {
     }
     if (!hasValidRole) {
       const inRoleFlow =
+        onboardingStep === 'lang_select' ||
         onboardingStep === 'role_select' ||
         onboardingStep === 'sub_options' ||
         (onboardingStep && onboardingStep.startsWith('role_reg_'));
@@ -207,12 +211,15 @@ export default function App() {
         <JobApplicantsScreen
           jobId={selectedJobId}
           highlightApplicantId={highlightApplicantId}
+          autoRateApplicantId={autoRateApplicantId}
+          onClearAutoRate={() => setAutoRateApplicantId(null)}
           onBack={() => {
             setSubScreen(null);
             setSelectedJobId(null);
             setHighlightApplicantId(null);
+            setAutoRateApplicantId(null);
           }}
-          onApplicantConfirmed={() => {}}
+          onApplicantConfirmed={() => { }}
           onOpenChat={(thread) => {
             setSelectedChatThread(thread || null);
             setSubScreen(null);
@@ -231,35 +238,42 @@ export default function App() {
       );
     }
 
+    const handleNotificationNavigate = (route) => {
+      if (!route) return;
+      if (route.kind === 'worker_job') {
+        setDeepLinkToast('');
+        setDeepLinkJobId(route.jobId);
+        setSubScreen(null);
+        setActiveTab('find');
+      } else if (route.kind === 'worker_jobs_list') {
+        setDeepLinkJobId(null);
+        setDeepLinkToast('Job not found / may have been deleted');
+        setSubScreen(null);
+        setActiveTab('find');
+      } else if (route.kind === 'employer_rate_worker') {
+        setSelectedJobId(route.jobId);
+        setHighlightApplicantId(route.applicationId || null);
+        setAutoRateApplicantId(route.applicationId || null);
+        setSubScreen('job_applicants');
+      } else if (route.kind === 'employer_applicants') {
+        setSelectedJobId(route.jobId);
+        setHighlightApplicantId(route.applicationId || null);
+        setSubScreen('job_applicants');
+      } else if (route.kind === 'employer_home') {
+        setSubScreen(null);
+        setActiveTab('home');
+      } else if (route.kind === 'chat') {
+        setSelectedChatThread(route.thread || null);
+        setSubScreen(null);
+        setActiveTab('messages');
+      }
+    };
+
     if (subScreen === 'notifications') {
       return (
         <NotificationsScreen
           onBack={() => setSubScreen(null)}
-          onNavigate={(route) => {
-            if (!route) return;
-            if (route.kind === 'worker_job') {
-              setDeepLinkToast('');
-              setDeepLinkJobId(route.jobId);
-              setSubScreen(null);
-              setActiveTab('find');
-            } else if (route.kind === 'worker_jobs_list') {
-              setDeepLinkJobId(null);
-              setDeepLinkToast('Job not found / may have been deleted');
-              setSubScreen(null);
-              setActiveTab('find');
-            } else if (route.kind === 'employer_applicants') {
-              setSelectedJobId(route.jobId);
-              setHighlightApplicantId(route.applicationId || null);
-              setSubScreen('job_applicants');
-            } else if (route.kind === 'employer_home') {
-              setSubScreen(null);
-              setActiveTab('home');
-            } else if (route.kind === 'chat') {
-              setSelectedChatThread(route.thread || null);
-              setSubScreen(null);
-              setActiveTab('messages');
-            }
-          }}
+          onNavigate={handleNotificationNavigate}
         />
       );
     }
@@ -269,14 +283,17 @@ export default function App() {
       case 'home':
         return renderDashboardByRole();
 
+      case 'notifications':
+        return (
+          <NotificationsScreen
+            onBack={() => setActiveTab('home')}
+            onNavigate={handleNotificationNavigate}
+          />
+        );
+
       case 'find':
         if (activeRole === 'EMPLOYER') {
-          return (
-            <PostJobScreen
-              onDone={() => setActiveTab('home')}
-              onBack={() => setActiveTab('home')}
-            />
-          );
+          return renderDashboardByRole();
         } else if (activeRole === 'CUSTOMER') {
           return (
             <RequestServiceScreen
@@ -301,6 +318,7 @@ export default function App() {
                 setDeepLinkToast('');
               }}
               onBack={() => setActiveTab('home')}
+              onOpenProfile={() => setActiveTab('profile')}
               onOpenChat={(thread) => {
                 setSelectedChatThread(thread || null);
                 setActiveTab('messages');
@@ -310,7 +328,7 @@ export default function App() {
         }
 
       case 'activity':
-        return <ActivityScreen onOpenChat={() => setActiveTab('messages')} />;
+        return <ActivityScreen onOpenChat={() => setActiveTab('messages')} onBack={() => setActiveTab('home')} />;
 
       case 'messages':
         return (
@@ -368,7 +386,7 @@ export default function App() {
             if (setLanguage) {
               setLanguage(langCode);
             }
-            if (langReturnTo === 'app') {
+            if (langReturnTo === 'app' || currentUser) {
               setLangReturnTo(null);
               setOnboardingStep(null);
             } else {
@@ -474,14 +492,28 @@ export default function App() {
           <AppHeader
             onOpenLocationModal={() => setIsLocationModalOpen(true)}
             onOpenLanguageModal={() => {
+              stopSpeaking();
               setLangReturnTo('app');
               setOnboardingStep('lang_select');
             }}
-            onOpenDemoSwitcher={() => setIsDemoSwitcherOpen(true)}
-            onOpenNotifications={() => setSubScreen('notifications')}
+            onOpenNotifications={() => {
+              stopSpeaking();
+              setSubScreen('notifications');
+            }}
             onOpenProfile={() => {
+              stopSpeaking();
               setSubScreen(null);
               setActiveTab('profile');
+            }}
+            onVoiceAction={(targetRole) => {
+              if (targetRole === 'WORKER') {
+                if (switchRole) switchRole('WORKER');
+                setSubScreen(null);
+                setActiveTab('find');
+              } else if (targetRole === 'EMPLOYER') {
+                if (switchRole) switchRole('EMPLOYER');
+                setSubScreen('post_job');
+              }
             }}
             showBack={activeTab !== 'home' || Boolean(subScreen)}
             onBack={() => {
@@ -503,8 +535,21 @@ export default function App() {
           <AndroidBottomNav
             activeTab={activeTab}
             onSelectTab={(tab) => {
+              stopSpeaking();
               setSubScreen(null);
               setActiveTab(tab);
+              if (tab === 'notifications') {
+                const uid = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
+                if (uid) {
+                  markActivityNotificationsRead(uid).catch(() => {});
+                }
+              }
+              if (tab === 'messages') {
+                const uid = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
+                if (uid) {
+                  markMessageNotificationsRead(uid).catch(() => {});
+                }
+              }
             }}
           />
         </div>

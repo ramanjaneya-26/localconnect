@@ -76,6 +76,15 @@ export async function markPaymentByEmployer({
     updatedAt: serverTimestamp()
   });
 
+  if (jobPostId) {
+    await updateDoc(doc(db, 'JobPosts', jobPostId), {
+      status: 'COMPLETED',
+      paymentStatus: nextPaymentStatus,
+      paidAt: nowIso,
+      updatedAt: serverTimestamp()
+    }).catch(() => {});
+  }
+
   if (isKeypadWorker) {
     const smsText = `${resolvedEmpName} says he paid ₹${numericAmount}. If you did NOT receive, call us / reply NO to this SMS.`;
     console.log(`SMS_SENT_TO: ${workerPhone || 'worker'}, PAYMENT_SMS: ${smsText}`);
@@ -95,6 +104,20 @@ export async function markPaymentByEmployer({
     chatId: tid,
     relatedId: jobPostId
   }).catch(() => {});
+
+  if (resolvedEmpId && !application.employerRated) {
+    const wName = application.workerName || 'Worker';
+    await createNotification({
+      toUserId: resolvedEmpId,
+      fromUserId: application.workerId || resolvedEmpId,
+      senderId: application.workerId || resolvedEmpId,
+      type: 'rate_worker',
+      message: `Payment Completed for ${jobTitle} - Please rate ${wName}`,
+      jobId: jobPostId,
+      applicationId: appId,
+      relatedId: jobPostId
+    }).catch(() => {});
+  }
 
   if (tid) {
     const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;

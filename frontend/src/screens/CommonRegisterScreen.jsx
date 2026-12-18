@@ -1381,6 +1381,7 @@ export function CommonRegisterScreen({ onComplete, onLoginSuccess, onBack }) {
               helperText="Required: Choose Use My Current Location or Set from Maps."
               error={locationError}
               mapTitle="Set Your Home Location"
+              hideAddressDetails
             />
           </section>
 

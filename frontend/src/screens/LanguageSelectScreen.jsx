@@ -2,9 +2,19 @@ import React, { useState, useEffect, useRef } from 'react';
 import { ChevronRight, Check, CheckCircle2, RotateCcw, ArrowLeft } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { extractFieldsFromSpeech } from '../utils/voiceNlu';
+import {
+  ASK_LANGUAGE_KN,
+  LANG_CHOICE_REPLIES,
+  speakFemale,
+  stopSpeaking,
+  detectExplicitLanguageChoice,
+  detectSpokenLanguage,
+  detectRoleIntent,
+  extractVoiceName
+} from '../utils/voiceAssistant';
+import { VoiceTestingModal } from '../components/VoiceTestingModal';
 
-const INITIAL_GREETING =
-  'Hello! Welcome to LocalConnect. Neevu yava bhashe matadtira? Meeru e bhasha matladataru? Neenga entha mozhi pesuveenga? Aap kaun si bhasha bolte hain? Which language do you speak?';
+const INITIAL_GREETING = ASK_LANGUAGE_KN;
 
 const LANG_TO_LOCALE = {
   kn: 'kn-IN',
@@ -168,6 +178,7 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
   const [profile, setProfile] = useState(EMPTY_PROFILE);
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [showVoiceTestingModal, setShowVoiceTestingModal] = useState(false);
   const [aiMessage, setAiMessage] = useState('');
   const [transcript, setTranscript] = useState('');
   const [micBlocked, setMicBlocked] = useState(false);
@@ -175,6 +186,7 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
   const selectedFemaleVoiceRef = useRef(null);
   const isGreetingPlayedRef = useRef(false);
   const recognitionRef = useRef(null);
+  const speechTokenRef = useRef(0);
   const listenTimeoutRef = useRef(null);
   const silenceTimerRef = useRef(null);
   const interimTextRef = useRef('');
@@ -252,7 +264,9 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
     if (recognitionRef.current) {
       try {
         recognitionRef.current.onend = null;
-        recognitionRef.current.stop();
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.abort();
       } catch {
         // ignore
       }
@@ -261,13 +275,12 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
   };
 
   const stopVoiceSession = () => {
+    speechTokenRef.current += 1;
     isActiveRef.current = false;
     isSpeakingRef.current = false;
     stopRecognitionOnly();
+    stopSpeaking();
     setIsSpeaking(false);
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
   };
 
   const persistProfile = (nextProfile) => {
@@ -294,53 +307,30 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
     }
   };
 
-  // Speak immediately using the SAME locked selectedFemaleVoice
+  // Speak immediately using native female voice (rate 0.85, 0.5s pause between sentences)
   const speakImmediate = (text, locale, { listenAfter = false } = {}) => {
     setAiMessage(text);
     stopRecognitionOnly();
 
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      if (listenAfter && isActiveRef.current && stepRef.current !== 'done') {
-        startListening10s();
+    speechTokenRef.current += 1;
+    const myToken = speechTokenRef.current;
+    const shortLang = String(locale || 'kn-IN').slice(0, 2).toLowerCase();
+
+    speakFemale(text, shortLang, {
+      onStart: () => {
+        if (myToken !== speechTokenRef.current) return;
+        isSpeakingRef.current = true;
+        setIsSpeaking(true);
+      },
+      onEnd: () => {
+        if (myToken !== speechTokenRef.current) return;
+        isSpeakingRef.current = false;
+        setIsSpeaking(false);
+        if (listenAfter && isActiveRef.current && stepRef.current !== 'done' && viewRef.current === 'choose') {
+          startListening10s();
+        }
       }
-      return;
-    }
-
-    if (!selectedFemaleVoiceRef.current) {
-      selectedFemaleVoiceRef.current = findFemaleVoice();
-    }
-
-    window.speechSynthesis.cancel();
-
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = locale;
-    utterance.rate = 0.9;
-    utterance.pitch = 1.1;
-    if (selectedFemaleVoiceRef.current) {
-      utterance.voice = selectedFemaleVoiceRef.current;
-    }
-
-    let finished = false;
-    const handleDone = () => {
-      if (finished) return;
-      finished = true;
-      isSpeakingRef.current = false;
-      setIsSpeaking(false);
-      if (listenAfter && isActiveRef.current && stepRef.current !== 'done' && viewRef.current === 'choose') {
-        startListening10s();
-      }
-    };
-
-    utterance.onstart = () => {
-      isSpeakingRef.current = true;
-      setIsSpeaking(true);
-    };
-    utterance.onend = handleDone;
-    utterance.onerror = handleDone;
-
-    isSpeakingRef.current = true;
-    setIsSpeaking(true);
-    window.speechSynthesis.speak(utterance);
+    });
   };
 
   const handleUserReply = (rawText) => {
@@ -352,8 +342,59 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
 
     const currentStep = stepRef.current;
     const currentProfile = { ...profileRef.current };
-    const activeLang = langRef.current || 'en';
-    const activeLocale = LANG_TO_LOCALE[activeLang] || 'en-IN';
+    const activeLang = langRef.current || 'kn';
+    const activeLocale = LANG_TO_LOCALE[activeLang] || 'kn-IN';
+
+    if (currentStep === 'lang_tap') {
+      const explicit = detectExplicitLanguageChoice(clean);
+      const intent = detectRoleIntent(clean);
+      const detected = explicit || detectSpokenLanguage(clean, 'kn');
+
+      if (intent === 'WORKER' || intent === 'EMPLOYER') {
+        const spokenName = extractVoiceName(clean);
+        langRef.current = detected;
+        setSelectedLang(detected);
+        localStorage.setItem('appLanguage', detected);
+        localStorage.setItem('localconnect_lang', detected);
+        if (setLanguage) setLanguage(detected);
+
+        const updated = { ...currentProfile, language: detected, ...(spokenName ? { name: spokenName } : {}) };
+        profileRef.current = updated;
+        setProfile(updated);
+        persistProfile(updated);
+
+        stepRef.current = 'need';
+        setStep('need');
+        const nextReply =
+          detected === 'te'
+            ? 'Meeku Coolie pani kavala? Leda Contract pani kavala?'
+            : 'Nimmage Coolie kelsa beka? Athava Contract kelsa beka?';
+        speakImmediate(nextReply, LANG_TO_LOCALE[detected] || 'kn-IN', { listenAfter: true });
+        return;
+      }
+
+      if (explicit) {
+        langRef.current = explicit;
+        setSelectedLang(explicit);
+        localStorage.setItem('appLanguage', explicit);
+        localStorage.setItem('localconnect_lang', explicit);
+        if (setLanguage) setLanguage(explicit);
+
+        const updated = { ...currentProfile, language: explicit };
+        profileRef.current = updated;
+        setProfile(updated);
+        persistProfile(updated);
+
+        stepRef.current = 'need';
+        setStep('need');
+        const reply = LANG_CHOICE_REPLIES[explicit] || LANG_CHOICE_REPLIES.kn;
+        speakImmediate(reply, LANG_TO_LOCALE[explicit] || 'kn-IN', { listenAfter: true });
+        return;
+      }
+
+      speakImmediate(INITIAL_GREETING, 'kn-IN', { listenAfter: true });
+      return;
+    }
 
     if (currentStep === 'need') {
       const needVal = extractNeed(clean);
@@ -515,23 +556,25 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
     }, 10000);
   };
 
-  // SPEAK - ಮಾತಾಡಿ click: immediately speak greeting ONCE in female voice, show language tap buttons
+  // SPEAK - ಮಾತಾಡಿ click: show Judges Under Testing popup first (do NOT start listening directly)
   const handleSpeakTap = () => {
     if (isSpeaking || isListening) {
       stopVoiceSession();
       return;
     }
+    setShowVoiceTestingModal(true);
+  };
 
+  const startVoiceBeta = () => {
+    setShowVoiceTestingModal(false);
     setMicBlocked(false);
     setTranscript('');
     isActiveRef.current = true;
+    langRef.current = 'kn';
     stepRef.current = 'lang_tap';
     setStep('lang_tap');
 
-    if (!isGreetingPlayedRef.current) {
-      isGreetingPlayedRef.current = true;
-      speakImmediate(INITIAL_GREETING, 'en-IN', { listenAfter: false });
-    }
+    speakImmediate(INITIAL_GREETING, 'kn-IN', { listenAfter: true });
   };
 
   // Language TAP inside Speak flow: NO voice detection, speak ONLY ONE question in SAME female voice
@@ -679,6 +722,9 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
               <span>🎤</span>
               <span>{isListening || isSpeaking ? 'STOP' : 'SPEAK - ಮಾತಾಡಿ'}</span>
             </button>
+            <p className="text-[11px] font-medium text-slate-500 text-center">
+              AI Voice Assistant is currently undergoing testing and improvements.
+            </p>
 
             <button
               type="button"
@@ -866,6 +912,16 @@ export function LanguageSelectScreen({ onSelectLanguage, onPost }) {
       <div className="pb-3 text-center text-[11px] font-bold text-slate-400">
         LocalConnect • Bengaluru, Karnataka
       </div>
+
+      <VoiceTestingModal
+        isOpen={showVoiceTestingModal}
+        onManualTyping={() => {
+          setShowVoiceTestingModal(false);
+          handleTypeTap();
+        }}
+        onTryVoiceBeta={startVoiceBeta}
+        onClose={() => setShowVoiceTestingModal(false)}
+      />
     </div>
   );
 }

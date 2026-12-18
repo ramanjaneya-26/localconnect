@@ -15,7 +15,8 @@ import {
   subscribeNotifications,
   fetchUserNotifications,
   markNotificationRead,
-  markAllNotificationsRead,
+  markActivityNotificationsRead,
+  isChatMessageNotification,
   resolveNotificationDeepLink
 } from '../../services/firestoreService';
 
@@ -77,7 +78,8 @@ export function NotificationsScreen({ onBack, onNavigate }) {
     }
   };
 
-  const unreadCount = notifications.filter((n) => !n.read && !n.isRead).length;
+  const activityNotifications = notifications.filter((n) => !isChatMessageNotification(n));
+  const unreadCount = activityNotifications.filter((n) => !n.read && !n.isRead).length;
 
   return (
     <div className="flex-1 flex flex-col p-4 bg-slate-50 overflow-y-auto pb-12">
@@ -88,9 +90,9 @@ export function NotificationsScreen({ onBack, onNavigate }) {
           </button>
           <div>
             <h2 className="font-black text-base text-slate-900">
-              Notifications {unreadCount > 0 ? `(${unreadCount})` : ''}
+              Activity {unreadCount > 0 ? `(${unreadCount})` : ''}
             </h2>
-            <p className="text-[11px] text-slate-500">Tap any notification to view details</p>
+            <p className="text-[11px] text-slate-500">Tap any activity to view details</p>
           </div>
         </div>
 
@@ -108,7 +110,7 @@ export function NotificationsScreen({ onBack, onNavigate }) {
           {unreadCount > 0 && (
             <button
               type="button"
-              onClick={() => markAllNotificationsRead(userId)}
+              onClick={() => markActivityNotificationsRead(userId)}
               className="px-3 py-1.5 bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold flex items-center gap-1"
             >
               <CheckCheck size={14} /> Mark all read
@@ -123,17 +125,17 @@ export function NotificationsScreen({ onBack, onNavigate }) {
         </div>
       )}
 
-      {notifications.length === 0 ? (
+      {activityNotifications.length === 0 ? (
         <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 space-y-2 mt-4">
           <Bell size={32} className="mx-auto text-slate-300" />
-          <p className="font-bold text-sm text-slate-700">No notifications yet</p>
+          <p className="font-bold text-sm text-slate-700">No activity yet</p>
           <p className="text-xs text-slate-500">
             Updates on job applications and service bookings will appear here.
           </p>
         </div>
       ) : (
         <div className="space-y-2.5">
-          {notifications.map((n) => {
+          {activityNotifications.map((n) => {
             const id = n.notificationId || n.id;
             const isUnread = !n.read && !n.isRead;
             const typeLower = String(n.type || '').toLowerCase();

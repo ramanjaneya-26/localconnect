@@ -3,14 +3,24 @@ import { User, ShieldCheck, Star, MapPin, Globe, PlusCircle, Check, LogOut, Arro
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { api, upsertLocalDemoUser } from '../../services/api';
-import { getWorkerProfile, getEmployerProfile, getWorkerStats, subscribeWorkerApplications, getReviewsForUser, saveWorkerProfile } from '../../services/firestoreService';
+import {
+  getWorkerProfile,
+  getEmployerProfile,
+  getWorkerStats,
+  subscribeWorkerApplications,
+  subscribeJobPosts,
+  subscribeEmployerJobApplications,
+  getReviewsForUser,
+  saveWorkerProfile
+} from '../../services/firestoreService';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { SmartAddRoleModal } from '../../components/SmartAddRoleModal';
 import { NewUserBadge } from '../../components/NewUserBadge';
 import { ExactLocationPicker } from '../../components/ExactLocationPicker';
 import { ClickableMapLocation } from '../../components/ClickableMapLocation';
-import { AVAILABILITY_OPTIONS, normalizeAvailability, formatAvailabilityLabel } from '../../utils/availabilityUtils';
+import { AVAILABILITY_OPTIONS, normalizeAvailability } from '../../utils/availabilityUtils';
+import { hasValidCoords } from '../../utils/locationUtils';
 
 export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDemoSwitcher }) {
   const { currentUser, activeRole, switchRole, registerRole, currentGps, setManualGpsLocation, roleProfiles, logout } = useAuth();
@@ -20,6 +30,8 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
   const [workerProfile, setWorkerProfile] = useState(null);
   const [employerProfile, setEmployerProfile] = useState(null);
   const [workerStats, setWorkerStats] = useState(null);
+  const [liveCompletedFromApps, setLiveCompletedFromApps] = useState(0);
+  const [employerHistoryCount, setEmployerHistoryCount] = useState(0);
   const [totalEarnings, setTotalEarnings] = useState(0);
   const [avatarLoadError, setAvatarLoadError] = useState(false);
   const [addRoleTarget, setAddRoleTarget] = useState(null);
@@ -30,16 +42,32 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
   const [editingLocation, setEditingLocation] = useState(false);
   const [savingLocation, setSavingLocation] = useState(false);
   const [locationSavedMsg, setLocationSavedMsg] = useState('');
+  const [otherDetailsOpen, setOtherDetailsOpen] = useState(false);
+  const [otherForm, setOtherForm] = useState({
+    education: '',
+    experience: '',
+    skills: '',
+    preferredJobType: 'gig',
+    expectedSalary: '',
+    availability: 'IMMEDIATE',
+    preferredLocation: '',
+    locationData: null
+  });
+  const [savingOtherDetails, setSavingOtherDetails] = useState(false);
+  const [otherDetailsSavedMsg, setOtherDetailsSavedMsg] = useState('');
 
   const userId = currentUser?.uid || currentUser?.firebaseUid || currentUser?.id;
   const avatarPhoto = currentUser?.profilePhoto || currentUser?.photoUrl || workerProfile?.profilePhoto || '';
   const displayName = currentUser?.fullName || currentUser?.name || 'User';
   const avatarInitial = displayName.trim().charAt(0).toUpperCase();
-  const unifiedCompletedCount = Math.max(
-    0,
-    Number(currentUser?.completedCount || 0),
-    Number(workerStats?.totalCompleted || 0)
-  );
+  const unifiedCompletedCount =
+    activeRole === 'EMPLOYER'
+      ? employerHistoryCount
+      : Math.max(
+          liveCompletedFromApps,
+          Number(workerStats?.totalCompleted || 0),
+          Number(currentUser?.completedCount || 0)
+        );
 
   useEffect(() => {
     setAvatarLoadError(false);
@@ -53,14 +81,89 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
       if (wp && typeof wp.hasWhatsApp === 'boolean') {
         setHasWhatsApp(wp.hasWhatsApp);
       }
+      if (wp) {
+        setOtherForm({
+          education: wp.education || '',
+          experience: wp.experience || '',
+          skills: Array.isArray(wp.skills) ? wp.skills.join(', ') : wp.skills || '',
+          preferredJobType: wp.preferred_work_type || wp.preferredJobType || 'gig',
+          expectedSalary: wp.expectedSalary || '',
+          availability: normalizeAvailability(wp.availability || 'IMMEDIATE'),
+          preferredLocation: wp.preferredLocation || '',
+          locationData: hasValidCoords(wp.locationDetails)
+            ? wp.locationDetails
+            : hasValidCoords(wp)
+            ? {
+                latitude: Number(wp.latitude ?? wp.lat),
+                longitude: Number(wp.longitude ?? wp.lng),
+                fullAddress: wp.preferredLocation || wp.location || '',
+                address: wp.preferredLocation || wp.location || ''
+              }
+            : null
+        });
+      }
     }).catch(() => { });
     getEmployerProfile(userId).then((ep) => setEmployerProfile(ep)).catch(() => { });
     getWorkerStats(userId).then((st) => setWorkerStats(st)).catch(() => { });
     const unsub = subscribeWorkerApplications(userId, (apps) => {
-      const earned = (apps || [])
-        .filter((a) => a.status === 'Completed')
-        .reduce((sum, a) => sum + Number(a.salary || a.dailyWage || 0), 0);
+      const list = apps || [];
+      const earned = list
+        .filter((a) => a.status === 'Completed' || String(a.paymentStatus || '').toLowerCase() === 'payment_confirmed')
+        .reduce((sum, a) => sum + Number(a.paymentAmount || a.salary || a.dailyWage || 0), 0);
       setTotalEarnings(earned);
+      const completedCount = list.filter((a) => {
+        const st = String(a?.status || '').toLowerCase();
+        const pSt = String(a?.paymentStatus || '').toLowerCase();
+        return st === 'completed' || st === 'hired' || pSt === 'payment_confirmed';
+      }).length;
+      setLiveCompletedFromApps(completedCount);
+    });
+    let latestEmpJobs = [];
+    let latestEmpApps = [];
+    const recomputeEmpHistory = () => {
+      const appsByJob = new Map();
+      latestEmpApps.forEach((a) => {
+        const jid = String(a?.jobPostId || a?.jobId || '');
+        if (!jid) return;
+        if (!appsByJob.has(jid)) appsByJob.set(jid, []);
+        appsByJob.get(jid).push(a);
+      });
+      const count = latestEmpJobs.filter((job) => {
+        const statusUpper = String(job?.status || '').toUpperCase();
+        if (['COMPLETED', 'PAID', 'HIRED', 'CANCELLED', 'EXPIRED', 'CLOSED'].includes(statusUpper)) {
+          return true;
+        }
+        const jid = String(job?.postId || job?.id || '');
+        const apps = appsByJob.get(jid) || [];
+        if (apps.length === 0) return false;
+        const hasActive = apps.some((a) => {
+          const st = String(a?.status || '').toLowerCase();
+          return st === 'accepted' || st === 'started' || st === 'verified';
+        });
+        if (hasActive) return false;
+        return apps.some((a) => {
+          const st = String(a?.status || '').toLowerCase();
+          const pSt = String(a?.paymentStatus || '').toLowerCase();
+          return (
+            st === 'completed' ||
+            st === 'hired' ||
+            st === 'cancelled' ||
+            st === 'expired' ||
+            pSt === 'payment_confirmed' ||
+            pSt === 'paid_by_employer' ||
+            pSt === 'waiting_for_worker_confirmation'
+          );
+        });
+      }).length;
+      setEmployerHistoryCount(count);
+    };
+    const unsubEmpJobs = subscribeJobPosts({ employerId: userId }, (posts) => {
+      latestEmpJobs = Array.isArray(posts) ? posts : [];
+      recomputeEmpHistory();
+    });
+    const unsubEmpApps = subscribeEmployerJobApplications(userId, (apps) => {
+      latestEmpApps = Array.isArray(apps) ? apps : [];
+      recomputeEmpHistory();
     });
     const handleSaveProfileLocation = async (loc) => {
     setManualGpsLocation(loc);
@@ -93,7 +196,63 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
     }
   };
 
-  return () => unsub();
+  const handleSaveOtherDetails = async (e) => {
+    e.preventDefault();
+    if (!userId) return;
+    try {
+      setSavingOtherDetails(true);
+      setOtherDetailsSavedMsg('');
+      const parsedSkills = String(otherForm.skills || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const normalizedAvail = normalizeAvailability(otherForm.availability);
+      localStorage.setItem('preferred_work_type', otherForm.preferredJobType);
+      localStorage.setItem('preferred_skill', parsedSkills.join(', '));
+      localStorage.setItem('preferred_skills', JSON.stringify(parsedSkills));
+      const payload = {
+        ...(workerProfile || {}),
+        education: otherForm.education,
+        experience: otherForm.experience,
+        skills: parsedSkills,
+        preferredJobType: otherForm.preferredJobType,
+        preferred_work_type: otherForm.preferredJobType,
+        expectedSalary: otherForm.expectedSalary,
+        availability: normalizedAvail,
+        preferred_skill: parsedSkills.join(', '),
+        preferred_skills: parsedSkills,
+        name: displayName,
+        fullName: displayName,
+        mobile: currentUser?.mobileNumber || currentUser?.phone || '',
+        phone: currentUser?.mobileNumber || currentUser?.phone || '',
+        ...(hasValidCoords(otherForm.locationData)
+          ? {
+              preferredLocation: otherForm.locationData.fullAddress || otherForm.locationData.address,
+              location: otherForm.locationData.address || otherForm.locationData.fullAddress,
+              latitude: otherForm.locationData.latitude,
+              longitude: otherForm.locationData.longitude,
+              locationDetails: otherForm.locationData
+            }
+          : {
+              preferredLocation: otherForm.preferredLocation || workerProfile?.preferredLocation || ''
+            })
+      };
+      await saveWorkerProfile(userId, payload);
+      setWorkerProfile(payload);
+      setOtherDetailsSavedMsg('Saved!');
+      setTimeout(() => setOtherDetailsSavedMsg(''), 3000);
+    } catch (err) {
+      setOtherDetailsSavedMsg(err?.message || 'Could not save');
+    } finally {
+      setSavingOtherDetails(false);
+    }
+  };
+
+  return () => {
+    unsub();
+    if (typeof unsubEmpJobs === 'function') unsubEmpJobs();
+    if (typeof unsubEmpApps === 'function') unsubEmpApps();
+  };
   }, [userId]);
 
   const loadReviews = async () => {
@@ -155,6 +314,58 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
       setTimeout(() => setLocationSavedMsg(''), 3000);
     } finally {
       setSavingLocation(false);
+    }
+  };
+
+  const handleSaveOtherDetails = async (e) => {
+    e.preventDefault();
+    if (!userId) return;
+    try {
+      setSavingOtherDetails(true);
+      setOtherDetailsSavedMsg('');
+      const parsedSkills = String(otherForm.skills || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const normalizedAvail = normalizeAvailability(otherForm.availability);
+      localStorage.setItem('preferred_work_type', otherForm.preferredJobType);
+      localStorage.setItem('preferred_skill', parsedSkills.join(', '));
+      localStorage.setItem('preferred_skills', JSON.stringify(parsedSkills));
+      const payload = {
+        ...(workerProfile || {}),
+        education: otherForm.education,
+        experience: otherForm.experience,
+        skills: parsedSkills,
+        preferredJobType: otherForm.preferredJobType,
+        preferred_work_type: otherForm.preferredJobType,
+        expectedSalary: otherForm.expectedSalary,
+        availability: normalizedAvail,
+        preferred_skill: parsedSkills.join(', '),
+        preferred_skills: parsedSkills,
+        name: displayName,
+        fullName: displayName,
+        mobile: currentUser?.mobileNumber || currentUser?.phone || '',
+        phone: currentUser?.mobileNumber || currentUser?.phone || '',
+        ...(hasValidCoords(otherForm.locationData)
+          ? {
+              preferredLocation: otherForm.locationData.fullAddress || otherForm.locationData.address,
+              location: otherForm.locationData.address || otherForm.locationData.fullAddress,
+              latitude: otherForm.locationData.latitude,
+              longitude: otherForm.locationData.longitude,
+              locationDetails: otherForm.locationData
+            }
+          : {
+              preferredLocation: otherForm.preferredLocation || workerProfile?.preferredLocation || ''
+            })
+      };
+      await saveWorkerProfile(userId, payload);
+      setWorkerProfile(payload);
+      setOtherDetailsSavedMsg('Saved!');
+      setTimeout(() => setOtherDetailsSavedMsg(''), 3000);
+    } catch (err) {
+      setOtherDetailsSavedMsg(err?.message || 'Could not save');
+    } finally {
+      setSavingOtherDetails(false);
     }
   };
 
@@ -240,37 +451,97 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
           <ShieldCheck size={14} className="text-green-600" />
           <span>
             {isKn ? 'ಸಕ್ರಿಯ ಪಾತ್ರ:' : 'Active Role:'}{' '}
-            {activeRole || currentUser?.roles?.[0] || 'WORKER'}
+            {(() => {
+              const r = activeRole || currentUser?.roles?.[0] || 'WORKER';
+              return String(r).toUpperCase() === 'WORKER' ? 'GIG WORKER' : r;
+            })()}
           </span>
         </div>
       </div>
 
-      {/* Education, Experience, Skills */}
-      {workerProfile && (
-        <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-2 text-xs">
-          <div className="flex items-center gap-1.5 font-black text-slate-800">
+      {/* SECTION 2 - OTHER DETAILS (Collapsible / Accordion, closed by default) */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setOtherDetailsOpen((prev) => !prev)}
+          aria-expanded={otherDetailsOpen}
+          className="w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-slate-50 transition-colors"
+        >
+          <span className="flex items-center gap-2 text-xs font-black text-slate-900">
             <Briefcase size={14} className="text-blue-600" />
-            <span>Profile Details</span>
-          </div>
-          <div className="grid grid-cols-1 gap-1.5 text-slate-700">
-            <p><span className="font-bold text-slate-900">Education:</span> {workerProfile.education || 'Not specified'}</p>
-            <p><span className="font-bold text-slate-900">Experience:</span> {workerProfile.experience || 'Not specified'}</p>
-            <p>
-              <span className="font-bold text-slate-900">Skills:</span>{' '}
-              {Array.isArray(workerProfile.skills) && workerProfile.skills.length > 0
-                ? workerProfile.skills.join(', ')
-                : workerProfile.skills || 'Not specified'}
-            </p>
-            <div className="pt-1 flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-900">Availability:</span>
+            <span>Other Details</span>
+          </span>
+          <span className="text-xs font-black text-slate-600">
+            {otherDetailsOpen ? '▼' : '▶'}
+          </span>
+        </button>
+
+        {otherDetailsOpen && (
+          <form onSubmit={handleSaveOtherDetails} className="px-4 pb-4 pt-2 border-t border-slate-100 space-y-3 text-xs">
+            <div>
+              <label className="font-bold text-slate-700 block mb-1">Education</label>
+              <input
+                type="text"
+                value={otherForm.education}
+                onChange={(e) => setOtherForm({ ...otherForm, education: e.target.value })}
+                placeholder="e.g., 10th Pass, 12th, Diploma, Graduate"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="font-bold text-slate-700 block mb-1">Experience</label>
+              <input
+                type="text"
+                value={otherForm.experience}
+                onChange={(e) => setOtherForm({ ...otherForm, experience: e.target.value })}
+                placeholder="e.g., Fresher, 2 Years"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="font-bold text-slate-700 block mb-1">Skills (comma separated)</label>
+              <input
+                type="text"
+                value={otherForm.skills}
+                onChange={(e) => setOtherForm({ ...otherForm, skills: e.target.value })}
+                placeholder="e.g., Driving, Packing, Billing"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">Preferred Job</label>
+                <select
+                  value={otherForm.preferredJobType}
+                  onChange={(e) => setOtherForm({ ...otherForm, preferredJobType: e.target.value })}
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded-xl outline-none bg-white"
+                >
+                  <option value="gig">Gig</option>
+                  <option value="parttime">Part-time</option>
+                  <option value="fulltime">Full-time</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">Salary (₹)</label>
+                <input
+                  type="number"
+                  value={otherForm.expectedSalary}
+                  onChange={(e) => setOtherForm({ ...otherForm, expectedSalary: e.target.value })}
+                  placeholder="15000"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="font-bold text-slate-700 block mb-1">Availability</label>
               <select
-                value={normalizeAvailability(workerProfile.availability)}
-                onChange={async (e) => {
-                  const nextAvail = normalizeAvailability(e.target.value);
-                  setWorkerProfile((prev) => ({ ...prev, availability: nextAvail }));
-                  await saveWorkerProfile(userId, { ...workerProfile, availability: nextAvail }).catch(() => {});
-                }}
-                className="px-2.5 py-1 rounded-lg border border-slate-300 bg-slate-50 text-xs font-bold text-slate-900 outline-none"
+                value={normalizeAvailability(otherForm.availability)}
+                onChange={(e) => setOtherForm({ ...otherForm, availability: e.target.value })}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none bg-white font-semibold"
                 aria-label="Worker Availability"
               >
                 {AVAILABILITY_OPTIONS.map((opt) => (
@@ -278,9 +549,38 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
                 ))}
               </select>
             </div>
-          </div>
-        </div>
-      )}
+
+            <div>
+              <ExactLocationPicker
+                value={otherForm.locationData}
+                onChange={(loc) =>
+                  setOtherForm({
+                    ...otherForm,
+                    preferredLocation: loc.fullAddress || loc.address,
+                    locationData: loc
+                  })
+                }
+                label="Work / Preferred Location"
+                helperText="Pick exact work location using GPS or Maps."
+                mapTitle="Set Work Location"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={savingOtherDetails}
+                className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl text-xs shadow disabled:opacity-60"
+              >
+                {savingOtherDetails ? 'Saving...' : 'Save'}
+              </button>
+              {otherDetailsSavedMsg && (
+                <span className="text-[11px] font-bold text-emerald-700">{otherDetailsSavedMsg}</span>
+              )}
+            </div>
+          </form>
+        )}
+      </div>
 
       {/* WhatsApp OTP Delivery Preference */}
       <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-2 text-xs">
@@ -422,6 +722,58 @@ export function ProfileScreen({ onBack, onAddRole, onOpenLanguageModal, onOpenDe
       setTimeout(() => setLocationSavedMsg(''), 3000);
     } finally {
       setSavingLocation(false);
+    }
+  };
+
+  const handleSaveOtherDetails = async (e) => {
+    e.preventDefault();
+    if (!userId) return;
+    try {
+      setSavingOtherDetails(true);
+      setOtherDetailsSavedMsg('');
+      const parsedSkills = String(otherForm.skills || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const normalizedAvail = normalizeAvailability(otherForm.availability);
+      localStorage.setItem('preferred_work_type', otherForm.preferredJobType);
+      localStorage.setItem('preferred_skill', parsedSkills.join(', '));
+      localStorage.setItem('preferred_skills', JSON.stringify(parsedSkills));
+      const payload = {
+        ...(workerProfile || {}),
+        education: otherForm.education,
+        experience: otherForm.experience,
+        skills: parsedSkills,
+        preferredJobType: otherForm.preferredJobType,
+        preferred_work_type: otherForm.preferredJobType,
+        expectedSalary: otherForm.expectedSalary,
+        availability: normalizedAvail,
+        preferred_skill: parsedSkills.join(', '),
+        preferred_skills: parsedSkills,
+        name: displayName,
+        fullName: displayName,
+        mobile: currentUser?.mobileNumber || currentUser?.phone || '',
+        phone: currentUser?.mobileNumber || currentUser?.phone || '',
+        ...(hasValidCoords(otherForm.locationData)
+          ? {
+              preferredLocation: otherForm.locationData.fullAddress || otherForm.locationData.address,
+              location: otherForm.locationData.address || otherForm.locationData.fullAddress,
+              latitude: otherForm.locationData.latitude,
+              longitude: otherForm.locationData.longitude,
+              locationDetails: otherForm.locationData
+            }
+          : {
+              preferredLocation: otherForm.preferredLocation || workerProfile?.preferredLocation || ''
+            })
+      };
+      await saveWorkerProfile(userId, payload);
+      setWorkerProfile(payload);
+      setOtherDetailsSavedMsg('Saved!');
+      setTimeout(() => setOtherDetailsSavedMsg(''), 3000);
+    } catch (err) {
+      setOtherDetailsSavedMsg(err?.message || 'Could not save');
+    } finally {
+      setSavingOtherDetails(false);
     }
   };
 

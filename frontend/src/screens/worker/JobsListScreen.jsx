@@ -13,7 +13,8 @@ import {
   ChevronRight,
   Phone,
   MessageSquare,
-  Users
+  Users,
+  X
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { NewUserBadge } from '../../components/NewUserBadge';
@@ -36,6 +37,7 @@ import {
   getWorkerProfile,
   saveWorkerProfile,
   isJobFilled,
+  isRecruitmentJob,
   createOrGetChatThread
 } from '../../services/firestoreService';
 import { confirmPaymentByWorker } from '../../services/paymentService';
@@ -105,7 +107,7 @@ function formatWorkTypeLabel(job) {
   return job?.type === 'gig' ? 'Gig Work' : job?.type || 'Full-time';
 }
 
-export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initialJobId = null, initialToast = '', onClearInitialJob }) {
+export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, onOpenProfile, initialJobId = null, initialToast = '', onClearInitialJob }) {
   const { currentUser, currentGps, workerType } = useAuth();
   const { t } = useLanguage();
 
@@ -171,9 +173,6 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
   const listScrollRef = useRef(null);
   const savedScrollTopRef = useRef(0);
 
-  // Job-Seeker Profile Page (for Part-time / Full-time & Gig)
-  const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
-
   const openJobDetail = (job) => {
     if (listScrollRef.current) {
       savedScrollTopRef.current = listScrollRef.current.scrollTop;
@@ -190,46 +189,16 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
     });
   };
 
-  const openProfilePage = () => {
-    if (listScrollRef.current) {
-      savedScrollTopRef.current = listScrollRef.current.scrollTop;
-    }
-    setIsProfileModalOpen(true);
-  };
-
-  const closeProfilePage = () => {
-    setIsProfileModalOpen(false);
-    requestAnimationFrame(() => {
-      if (listScrollRef.current) {
-        listScrollRef.current.scrollTop = savedScrollTopRef.current;
-      }
-    });
-  };
-
   useEffect(() => {
     const handleAndroidBack = (e) => {
       if (selectedJob) {
         e.preventDefault();
         closeJobDetail();
-      } else if (isProfileModalOpen) {
-        e.preventDefault();
-        closeProfilePage();
       }
     };
     window.addEventListener('localconnect:android-back', handleAndroidBack);
     return () => window.removeEventListener('localconnect:android-back', handleAndroidBack);
-  }, [selectedJob, isProfileModalOpen]);
-  const [profileForm, setProfileForm] = useState({
-    education: '',
-    experience: '',
-    skills: '',
-    preferredJobType: 'fulltime',
-    expectedSalary: '',
-    availability: 'Immediate',
-    preferredLocation: '',
-    locationData: null
-  });
-  const [savingProfile, setSavingProfile] = useState(false);
+  }, [selectedJob]);
 
   useEffect(() => {
     setLoading(true);
@@ -244,27 +213,7 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
       getWorkerProfile(workerId)
         .then((wp) => {
           if (wp) {
-            const profWorkType = wp.preferred_work_type || wp.preferredJobType || 'fulltime';
             const profSkills = parseSkillsList(wp.preferred_skill, wp.preferred_skills || wp.skills);
-            setProfileForm({
-              education: wp.education || '',
-              experience: wp.experience || '',
-              skills: Array.isArray(wp.skills) ? wp.skills.join(', ') : wp.skills || '',
-              preferredJobType: profWorkType,
-              expectedSalary: wp.expectedSalary || '',
-              availability: normalizeAvailability(wp.availability || 'IMMEDIATE'),
-              preferredLocation: wp.preferredLocation || '',
-              locationData: hasValidCoords(wp.locationDetails)
-                ? wp.locationDetails
-                : hasValidCoords(wp)
-                ? {
-                    latitude: Number(wp.latitude ?? wp.lat),
-                    longitude: Number(wp.longitude ?? wp.lng),
-                    fullAddress: wp.preferredLocation || wp.location || '',
-                    address: wp.preferredLocation || wp.location || ''
-                  }
-                : null
-            });
             if (wp.availability) {
               setWorkerAvailability(normalizeAvailability(wp.availability));
             }
@@ -351,12 +300,26 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
           if (dist !== null && dist > 20) return false;
         }
       }
-      if (dateFilter) {
-        if ((job.date || '') !== dateFilter) return false;
+      if (dateFilter && dateFilter.trim()) {
+        const jobDate = String(job.date || job.workDate || '').trim();
+        if (jobDate !== dateFilter.trim()) return false;
       }
-      if (minPayFilter) {
-        const pay = Number(job.payment ?? job.salary ?? 0);
-        if (pay < Number(minPayFilter)) return false;
+      if (String(minPayFilter || '').trim()) {
+        const parsePayNumber = (raw) => {
+          if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+          const cleaned = String(raw ?? '')
+            .replace(/₹/g, '')
+            .replace(/,/g, '')
+            .replace(/\/.*$/i, '')
+            .replace(/[^\d.]/g, '')
+            .trim();
+          return cleaned ? Number(cleaned) : NaN;
+        };
+        const targetPay = parsePayNumber(minPayFilter);
+        if (Number.isFinite(targetPay)) {
+          const jobPay = parsePayNumber(job.payment ?? job.salary ?? job.wagePerWorker ?? '');
+          if (!Number.isFinite(jobPay) || jobPay !== targetPay) return false;
+        }
       }
       if (!availabilityFilterOverride && !doesJobMatchWorkerAvailability(job, workerAvailability)) {
         return false;
@@ -403,49 +366,6 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
       setFeedback({ type: 'error', text: err?.message || 'Failed to withdraw' });
     } finally {
       setBusyJobId(null);
-    }
-  };
-
-  const handleSaveProfile = async (e) => {
-    e.preventDefault();
-    if (!workerId) return;
-    try {
-      setSavingProfile(true);
-      const updatedSkills = parseSkillsList(profileForm.skills, []);
-      localStorage.setItem('preferred_work_type', profileForm.preferredJobType);
-      localStorage.setItem('preferred_skill', updatedSkills.join(', '));
-      localStorage.setItem('preferred_skills', JSON.stringify(updatedSkills));
-      const normalizedAvail = normalizeAvailability(profileForm.availability);
-      await saveWorkerProfile(workerId, {
-        ...profileForm,
-        availability: normalizedAvail,
-        name: currentUser?.fullName || currentUser?.name || '',
-        fullName: currentUser?.fullName || currentUser?.name || '',
-        mobile: currentUser?.mobileNumber || currentUser?.phone || '',
-        phone: currentUser?.mobileNumber || currentUser?.phone || '',
-        email: currentUser?.email || '',
-        preferred_work_type: profileForm.preferredJobType,
-        preferred_skill: updatedSkills.join(', '),
-        preferred_skills: updatedSkills,
-        ...(hasValidCoords(profileForm.locationData)
-          ? {
-              preferredLocation: profileForm.locationData.fullAddress || profileForm.locationData.address,
-              location: profileForm.locationData.address || profileForm.locationData.fullAddress,
-              latitude: profileForm.locationData.latitude,
-              longitude: profileForm.locationData.longitude,
-              locationDetails: profileForm.locationData
-            }
-          : {})
-      });
-      setWorkerAvailability(normalizedAvail);
-      setAvailabilityFilterOverride(false);
-      setActiveSkills(updatedSkills);
-      setIsProfileModalOpen(false);
-      setFeedback({ type: 'success', text: 'Profile saved!' });
-    } catch (err) {
-      setFeedback({ type: 'error', text: err?.message || 'Could not save profile' });
-    } finally {
-      setSavingProfile(false);
     }
   };
 
@@ -498,119 +418,6 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
             Browse More Jobs
           </button>
         </div>
-      </div>
-    );
-  }
-
-  if (isProfileModalOpen) {
-    return (
-      <div className="flex-1 flex flex-col bg-slate-50 h-full overflow-y-auto">
-        <div className="sticky top-0 z-10 bg-white border-b border-slate-200 px-4 py-3 flex items-center gap-2">
-          <button
-            type="button"
-            onClick={closeProfilePage}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-black"
-          >
-            <ArrowLeft size={15} /> Back
-          </button>
-          <h3 className="font-black text-base text-slate-900">Job-Seeker Profile</h3>
-        </div>
-
-        <form onSubmit={handleSaveProfile} className="p-4 space-y-3 pb-12">
-          <div className="bg-white rounded-2xl p-4 border border-slate-200 space-y-3 text-xs">
-            <div>
-              <label className="font-bold text-slate-700 block mb-1">Education</label>
-              <input
-                type="text"
-                value={profileForm.education}
-                onChange={(e) => setProfileForm({ ...profileForm, education: e.target.value })}
-                placeholder="e.g., 10th Pass, 12th, Diploma, Graduate"
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
-              />
-            </div>
-            <div>
-              <label className="font-bold text-slate-700 block mb-1">Experience</label>
-              <input
-                type="text"
-                value={profileForm.experience}
-                onChange={(e) => setProfileForm({ ...profileForm, experience: e.target.value })}
-                placeholder="e.g., Fresher, 2 Years"
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
-              />
-            </div>
-            <div>
-              <label className="font-bold text-slate-700 block mb-1">Skills (comma separated)</label>
-              <input
-                type="text"
-                value={profileForm.skills}
-                onChange={(e) => setProfileForm({ ...profileForm, skills: e.target.value })}
-                placeholder="e.g., Driving, Packing, Billing"
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">Preferred Job Type</label>
-                <select
-                  value={profileForm.preferredJobType}
-                  onChange={(e) => setProfileForm({ ...profileForm, preferredJobType: e.target.value })}
-                  className="w-full px-2.5 py-2 border border-slate-300 rounded-xl outline-none bg-white"
-                >
-                  <option value="gig">Gig</option>
-                  <option value="parttime">Part-time</option>
-                  <option value="fulltime">Full-time</option>
-                </select>
-              </div>
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">Expected Salary (₹)</label>
-                <input
-                  type="number"
-                  value={profileForm.expectedSalary}
-                  onChange={(e) => setProfileForm({ ...profileForm, expectedSalary: e.target.value })}
-                  placeholder="15000"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none"
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">Availability</label>
-                <select
-                  value={normalizeAvailability(profileForm.availability)}
-                  onChange={(e) => setProfileForm({ ...profileForm, availability: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl outline-none bg-white font-semibold"
-                >
-                  {AVAILABILITY_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="col-span-2">
-                <ExactLocationPicker
-                  value={profileForm.locationData}
-                  onChange={(loc) =>
-                    setProfileForm({
-                      ...profileForm,
-                      preferredLocation: loc.fullAddress || loc.address,
-                      locationData: loc
-                    })
-                  }
-                  label="Work / Preferred Location *"
-                  helperText="Pick exact work location using GPS or Maps."
-                  mapTitle="Set Work Location"
-                />
-              </div>
-            </div>
-          </div>
-
-          <button
-            type="submit"
-            disabled={savingProfile}
-            className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl text-xs shadow"
-          >
-            {savingProfile ? 'Saving...' : 'Save Job-Seeker Profile'}
-          </button>
-        </form>
       </div>
     );
   }
@@ -767,17 +574,9 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
               </div>
             </div>
 
-            <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-              <div>
-                <span className="text-[10px] font-black uppercase text-slate-400 block">Phone</span>
-                <span className="font-black text-slate-900">{empPhone}</span>
-              </div>
-              <a
-                href={`tel:${empPhone}`}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-black text-xs"
-              >
-                <Phone size={13} /> Call
-              </a>
+            <div className="pt-2 border-t border-slate-100">
+              <span className="text-[10px] font-black uppercase text-slate-400 block">Phone</span>
+              <span className="font-black text-slate-900">{empPhone}</span>
             </div>
           </div>
 
@@ -785,9 +584,31 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
           {(() => {
             const appSt = String(existingApp?.status || '').toLowerCase();
             const isAccepted = appSt === 'accepted';
+            const isHired = appSt === 'hired';
             const isWorking = appSt === 'started' || appSt === 'verified';
             const isCompleted = appSt === 'completed';
-            if (!isAccepted && !isWorking && !isCompleted) return null;
+            const isRecruitment = isRecruitmentJob(selectedJob) || isRecruitmentJob(existingApp);
+            if (!isAccepted && !isHired && !isWorking && !isCompleted) return null;
+
+            if (isRecruitment) {
+              return (
+                <div className="bg-emerald-50 border-2 border-emerald-300 rounded-2xl p-3.5 space-y-2 shadow-xs">
+                  <div className="flex items-center justify-between gap-2 text-emerald-900 font-black text-xs">
+                    <span className="flex items-center gap-1.5">
+                      <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                      {isHired
+                        ? `✓ Hired for ${selectedJob?.title || 'this job'}`
+                        : isCompleted
+                        ? `✓ Completed for ${selectedJob?.title || 'this job'}`
+                        : 'Accepted - Chat to discuss joining'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-black shrink-0">
+                      {isHired ? 'Hired' : isCompleted ? 'Completed' : 'Accepted'}
+                    </span>
+                  </div>
+                </div>
+              );
+            }
 
             const pStatus = String(existingApp?.paymentStatus || '').toLowerCase();
             const isPaidWaiting = pStatus === 'waiting_for_worker_confirmation' || pStatus === 'paid_by_employer';
@@ -891,32 +712,16 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
                   </div>
                 )}
 
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!onOpenChat) return;
-                      const thread = await createOrGetChatThread({
-                        jobId: postId,
-                        jobTitle: selectedJob.title || 'Job',
-                        employerId: String(selectedJob.employerId || ''),
-                        employerName: empName,
-                        workerId: String(workerId || ''),
-                        workerName: currentUser?.fullName || currentUser?.name || 'Worker'
-                      }).catch(() => null);
-                      onOpenChat(thread);
-                    }}
-                    className="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1"
-                  >
-                    <MessageSquare size={13} /> Chat with Employer
-                  </button>
-                  <a
-                    href={`tel:${empPhone}`}
-                    className="py-2 px-3 bg-white border border-emerald-300 text-emerald-800 rounded-xl text-xs font-black flex items-center justify-center gap-1"
-                  >
-                    <Phone size={13} /> Call Employer
-                  </a>
-                </div>
+                {isAccepted && existingApp?.otp && (
+                  <div className="p-3 bg-amber-50 border-2 border-amber-300 rounded-xl text-xs space-y-1">
+                    <div className="font-black text-amber-900">
+                      Your OTP for {selectedJob?.title || 'this job'}: <span className="text-base tracking-widest">{existingApp.otp}</span>
+                    </div>
+                    <p className="text-[11px] font-bold text-amber-800">
+                      Share this OTP with {empName} when he arrives to verify.
+                    </p>
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -1002,7 +807,7 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
             href={`tel:${empPhone}`}
             className="py-2.5 px-2 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 font-black text-xs flex items-center justify-center gap-1"
           >
-            <Phone size={14} /> Call
+            <Phone size={14} /> Call Employer
           </a>
           <button
             type="button"
@@ -1080,7 +885,7 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
 
         <button
           type="button"
-          onClick={openProfilePage}
+          onClick={() => (onOpenProfile ? onOpenProfile() : null)}
           className="px-3 py-1.5 bg-indigo-600 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-sm"
         >
           <UserCheck size={14} /> {t('jobs.myProfile', 'My Profile') === 'jobs.myProfile' ? 'My Profile' : t('jobs.myProfile', 'My Profile')}
@@ -1228,20 +1033,55 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
                     : 'Filter Pin'}
                 </span>
               </button>
+              <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-xl px-1.5 py-1">
+                <input
+                  type="date"
+                  value={dateFilter}
+                  onChange={(e) => setDateFilter(e.target.value)}
+                  className="bg-transparent text-[11px] font-semibold outline-none w-full min-w-0"
+                  aria-label="Filter by date"
+                />
+                {dateFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setDateFilter('')}
+                    className="p-0.5 rounded-full hover:bg-slate-200 text-slate-500 hover:text-slate-800 shrink-0"
+                    title="Clear date filter"
+                    aria-label="Clear date filter"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
               <input
-                type="date"
-                value={dateFilter}
-                onChange={(e) => setDateFilter(e.target.value)}
-                className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-semibold outline-none"
-              />
-              <input
-                type="number"
+                type="text"
+                inputMode="numeric"
                 value={minPayFilter}
                 onChange={(e) => setMinPayFilter(e.target.value)}
-                placeholder={t('jobs.minPayPlaceholder')}
+                placeholder="Pay / Day (₹)"
                 className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-semibold outline-none"
+                aria-label="Filter by pay per day amount"
               />
             </div>
+
+            {(searchText.trim() || dateFilter || String(minPayFilter || '').trim() || hasValidCoords(locationFilterData)) && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchText('');
+                    setDateFilter('');
+                    setMinPayFilter('');
+                    setLocationFilterData(null);
+                    setShowLocationFilterPicker(false);
+                  }}
+                  className="text-[11px] font-black text-red-600 hover:text-red-700 underline flex items-center gap-1"
+                  data-testid="clear-all-filters-btn"
+                >
+                  <X size={12} /> Clear All Filters
+                </button>
+              </div>
+            )}
 
             {showLocationFilterPicker && (
               <div className="pt-2 border-t border-slate-200 space-y-2">
@@ -1323,6 +1163,15 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
                         {job.title}
                       </h3>
                       <div className="flex items-center gap-1 shrink-0">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                          workTypeLabel === 'Full Time'
+                            ? 'bg-purple-100 text-purple-800'
+                            : workTypeLabel === 'Part Time'
+                            ? 'bg-blue-100 text-blue-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}>
+                          {workTypeLabel === 'Full Time' ? 'FULL TIME' : workTypeLabel === 'Part Time' ? 'PART TIME' : 'GIG'}
+                        </span>
                         {isJobWeekend(job) && (
                           <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black">
                             Weekend (Sat-Sun)
@@ -1363,7 +1212,22 @@ export function JobsListScreen({ defaultFilter = null, onBack, onOpenChat, initi
                         <span>•</span>
                         <span className="font-bold text-slate-700">{workTypeLabel}</span>
                       </div>
-                      <span className="inline-flex items-center gap-0.5 text-blue-600 font-black shrink-0">
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openJobDetail(job);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openJobDetail(job);
+                          }
+                        }}
+                        className="inline-flex items-center gap-0.5 text-blue-600 font-black shrink-0"
+                      >
                         View Details <ChevronRight size={14} />
                       </span>
                     </div>
